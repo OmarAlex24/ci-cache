@@ -17,6 +17,10 @@
 # are capped at 5 seconds through ci-cache-env.sh, and back off for 5 minutes after a
 # failure (the timestamp is in ~/.ci-cache.env.hook-backoff).
 
+# It needs bash 4.4 or newer (`local -`, `{fd}` redirections, `[[ -v ]]`). Older bash, such as
+# macOS's /bin/bash 3.2, skips it here, before parsing the rest, so it stays silent.
+((BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4))) || return 0
+
 if [[ -z ${CI_CACHE_HOOK_LOADED:-} ]]; then
   export CI_CACHE_HOOK_LOADED=1
 

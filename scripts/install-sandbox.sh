@@ -30,7 +30,7 @@ set -euo pipefail
 # so a change to one of these files has to update its line here in the same commit.
 SUMS='
 dd3e89b005232aaad55f8f1299104a077e2046f878fe7d3a8d82ded3b08abfec  scripts/ci-cache-env.sh
-5b8386b34ae70f79c2075b22b6d0ab9922c870991dac8d6a6134e5d8c7faf77c  scripts/ci-cache-hook.sh
+8f50a818984cb29e1f55a9b37d461d6dd92d48c136c72ad96324f8763cd84c25  scripts/ci-cache-hook.sh
 c4b30c3df9879062d7a39f5ae54f7473d6f75a098c267f648f8dde05bc3bba86  scripts/cache-fingerprint.sh
 6947523353bf7138b50b67bff3d8771d437a366c7f59dc0839a2e86db36a078c  skill/ci-cache/templates/sandbox-install-sccache.sh
 '
