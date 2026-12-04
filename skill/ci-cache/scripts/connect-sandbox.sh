@@ -3,10 +3,11 @@
 # Connects a repo's Boat sandboxes to the ci-cache engine:
 #   1. finds the Boat environment that holds the repo (or takes it as an argument);
 #   2. sets CI_CACHE_URL and CI_CACHE_SANDBOX_KEY in it (values from stdin, never argv);
-#   3. delivers three Boat secret files into ~/.ci-cache/ in the sandbox: the engine's
-#      scripts/ci-cache-env.sh and scripts/cache-fingerprint.sh (ci-cache-env.sh uploads
-#      its output for CI to compare) and this skill's templates/sandbox-install-sccache.sh
-#      (the Boat image has cargo but no sccache);
+#   3. delivers four Boat secret files into ~/.ci-cache/ in the sandbox: the engine's
+#      scripts/ci-cache-env.sh, scripts/ci-cache-hook.sh (for a launcher's BASH_ENV) and
+#      scripts/cache-fingerprint.sh (ci-cache-env.sh uploads its output for CI to compare),
+#      plus this skill's templates/sandbox-install-sccache.sh (the Boat image has cargo
+#      but no sccache);
 #   4. runs `boat env upgrade` so live sandboxes get the new version.
 #
 #   connect-sandbox.sh <owner/repo> [env] [--dry-run] [--create-env] [--dir DIR] [--label L]
@@ -17,7 +18,7 @@
 #                 its own: name it to change it.
 #   --dry-run     discover and print every write, change nothing
 #   --create-env  create [env] if it does not exist (boat env new); never implicit
-#   --dir         in-sandbox directory for both files, relative to the sandbox home
+#   --dir         in-sandbox directory for the delivered files, relative to the sandbox home
 #                 (default .ci-cache -> /home/user/.ci-cache). Boat writes them mode 644:
 #                 run them with `bash`.
 #   --label       the key's label in mint-sandbox-key.sh (default: the label-less key)
@@ -94,6 +95,7 @@ engine=${CI_CACHE_REPO:-}
 if [[ -z $engine && -f $skill_root/../../scripts/ci-cache-env.sh ]]; then engine=$(cd "$skill_root/../.." && pwd); fi
 [[ -n $engine ]] || die "set CI_CACHE_REPO to your ci-cache checkout (it holds scripts/ci-cache-env.sh)"
 env_script=$engine/scripts/ci-cache-env.sh
+hook_script=$engine/scripts/ci-cache-hook.sh
 installer=$skill_root/templates/sandbox-install-sccache.sh
 
 boat=${BOAT:-}
@@ -103,6 +105,7 @@ fi
 command -v "$boat" >/dev/null 2>&1 || die "boat CLI not found (set BOAT)"
 command -v jq >/dev/null 2>&1 || die "jq is required"
 [[ -f $env_script ]] || die "no $env_script (set CI_CACHE_REPO)"
+[[ -f $hook_script ]] || die "no $hook_script (set CI_CACHE_REPO)"
 [[ -f $keys_file ]] || die "no $keys_file"
 [[ -f $installer ]] || die "no $installer"
 
@@ -202,6 +205,7 @@ echo "Boat env:    $env_name ($found_by)"
 echo "Worker:      $url"
 echo "key:         CI_CACHE_SANDBOX_KEY from $key_var in $keys_file"
 echo "files:       $env_script ($engine_rev) -> /home/user/$dir/ci-cache-env.sh"
+echo "             $hook_script -> /home/user/$dir/ci-cache-hook.sh"
 echo "             $engine/scripts/cache-fingerprint.sh -> /home/user/$dir/cache-fingerprint.sh"
 echo "             $installer -> /home/user/$dir/install-sccache.sh"
 $dry_run && echo "mode:        dry run, nothing changes"
@@ -258,8 +262,8 @@ fi
 
 # cache-fingerprint.sh goes next to ci-cache-env.sh, which uploads its output after each
 # session so the branch's CI compares fingerprints on its own.
-for pair in "ci-cache-env.sh:$env_script" "cache-fingerprint.sh:$engine/scripts/cache-fingerprint.sh" \
-  "install-sccache.sh:$installer"; do
+for pair in "ci-cache-env.sh:$env_script" "ci-cache-hook.sh:$hook_script" \
+  "cache-fingerprint.sh:$engine/scripts/cache-fingerprint.sh" "install-sccache.sh:$installer"; do
   target=$dir/${pair%%:*} source=${pair#*:}
   step "set-file $target (from $source)" -- env set-file "$env_name" "$target" --from "$source"
   if ! $dry_run; then
@@ -286,5 +290,7 @@ cat <<EOF
 Next, in a sandbox started with --environment $env_name, from /home/user/${repo#*/}:
   bash ~/$dir/install-sccache.sh     # Rust repos only
   bash ~/$dir/ci-cache-env.sh && source ~/.ci-cache.env
+Then point the agent launcher's BASH_ENV at /home/user/$dir/ci-cache-hook.sh, or keep
+sourcing ~/.ci-cache.env in every shell that builds.
 Variables that enter cache keys (RUSTFLAGS, CARGO_*) must equal the CI workflow's env:.
 EOF

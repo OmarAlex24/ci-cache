@@ -767,8 +767,8 @@ curl -fsSL "https://raw.githubusercontent.com/OmarAlex24/ci-cache/$ref/scripts/i
   bash -s -- --ref "$ref" --rust      # --rust also installs sccache (Linux x86_64/aarch64)
 ```
 
-It puts `ci-cache-env.sh` and `cache-fingerprint.sh` in `~/.ci-cache/` (`--dir` for another
-place; `CI_CACHE_SOURCE` for a fork's raw URL). From a checkout:
+It puts `ci-cache-env.sh`, `ci-cache-hook.sh` and `cache-fingerprint.sh` in `~/.ci-cache/`
+(`--dir` for another place; `CI_CACHE_SOURCE` for a fork's raw URL). From a checkout:
 `bash scripts/install-sandbox.sh [--rust]`.
 
 **Use**, in the repo, on the branch the agent works on:
@@ -792,8 +792,29 @@ script, which needs `CI_CACHE_SANDBOX_KEY` still in the environment. If renewal 
 says why, unsets the cache variables and returns 1, so a build never writes to the wrong
 branch with a stale token. It works in bash, zsh and dash, under `set -u`, from any directory
 (it checks the repo the session was made for); `CI_CACHE_NO_REFRESH=1` turns it off, and a branch pinned with
-`CI_CACHE_BRANCH` is never switched. So put `source ~/.ci-cache.env` in each shell that
-builds (or the agent's shell profile).
+`CI_CACHE_BRANCH` is never switched.
+
+**Every agent shell: `ci-cache-hook.sh`.** Coding agents often run each command as a fresh
+non-interactive `bash -c`, with no chance for a profile or a remembered `source` line. Bash
+reads the file named by `BASH_ENV` before every such command, so point it at the installed
+hook on whatever launches the agent:
+
+```sh
+BASH_ENV=$HOME/.ci-cache/ci-cache-hook.sh
+```
+
+In T3 Code on Boat, this belongs in t3-boat-sentinel's per-project `bashEnv` field once that
+field ships. The hook is silent, preserves the command's exit status and shell options, and
+sources `~/.ci-cache.env` (or `CI_CACHE_ENV_FILE`) in every fresh shell. When `CI_CACHE_URL`
+or `CI_CACHE_SANDBOX_KEY` is missing it parses only those two `export` lines from Boat's
+`/run/ascii-secrets/env.sh` (`CI_CACHE_HOOK_SECRETS_FILE` overrides the path); it never
+sources that file. Renewals are serialized with `~/.ci-cache.env.lock`, capped at 5 seconds,
+and skipped for 5 minutes after a failure (recorded in `~/.ci-cache.env.hook-backoff`) so a
+down Worker doesn't make every command wait. Diagnostics are redacted into the 16 KiB-capped
+`~/.ci-cache/hook.log` (mode 600), never the command's output.
+
+If the launcher can't set `BASH_ENV`, the manual flow is still the fallback: put
+`source ~/.ci-cache.env` in each shell that builds (or the agent's shell profile).
 
 **The path.** sccache keys include the absolute path, so sandbox and CI must build at the
 same one, with the same toolchain and flags: clone at `/home/user/<repo>` (the action's
@@ -892,7 +913,10 @@ pnpm lint:sh                        # shellcheck of the client scripts
   (`scripts/mint-session.mjs`); there are no dev-only routes in the Worker. To use one that
   is already running: `CI_CACHE_URL=http://127.0.0.1:8787 pnpm e2e:turbo`.
 - `pnpm e2e:sandbox` tests `ci-cache-env.sh` with a sandbox key generated on the fly
-  (passed to `wrangler dev` with `--var SANDBOX_KEYS`). `pnpm e2e:setup` tests
+  (passed to `wrangler dev` with `--var SANDBOX_KEYS`). `pnpm e2e:hook` tests
+  `ci-cache-hook.sh` through `BASH_ENV` with `env -i`: silence, exactly one serialized
+  renewal across parallel shells, no execution of the secrets file, exit-status and
+  shell-option preservation, failure backoff and the renewal timeout. `pnpm e2e:setup` tests
   `setup/setup.sh` with a server that fakes GitHub's OIDC and `/v1/session` (the real OIDC
   only exists inside Actions) and, if Docker is available, runs the SHA-256-checked sccache
   install and the `mount --bind` on Ubuntu. `pnpm e2e:fingerprint` uploads a sandbox

@@ -129,6 +129,10 @@ try {
   fakeSccache(dir, null);
   mkdirSync(join(dir, "workspace", ".turbo", "runs"), { recursive: true });
   writeFileSync(join(dir, "workspace", ".turbo", "runs", "bad.json"), "{not json");
+  // report.sh only reads summaries newer than the setup state file; on fast filesystems
+  // both writes can land in the same timestamp, so make this one unambiguously newer.
+  const newerThanSetup = new Date(Date.now() + 1000);
+  utimesSync(join(dir, "workspace", ".turbo", "runs", "bad.json"), newerThanSetup, newerThanSetup);
   r = await report(dir);
   check(r.code === 0 && r.summary.includes("could not read sccache's stats"), "sccache failing → a row that says so, exit 0");
   check(r.summary.includes("could not read the turbo run summaries"), "broken turbo JSON → a row that says so");

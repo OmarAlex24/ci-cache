@@ -150,6 +150,9 @@ try {
   check(s.rc === 0 && s.stderr === "" && claims(s.token).branch === "feature/switched", "the next source is silent again");
 
   const renewed = s.token;
+  // Session tokens are deterministic within one expiry second: wait long enough for
+  // the next one, or a correct renewal can mint the byte-identical token and look like no renewal.
+  await new Promise((resolve) => setTimeout(resolve, 1100));
   writeFileSync(file, readFileSync(file, "utf8").replace(/_cce_exp=\d+/, "_cce_exp=1000"));
   s = await source();
   check(s.rc === 0 && s.stderr.includes("expires within 15 minutes") && s.token !== renewed && claims(s.token).branch === "feature/switched", "an expired token is renewed on the same branch");

@@ -3,16 +3,18 @@
 The payoff of ci-cache is that the agent's own build in its sandbox warms
 the cache for its PR. This page is about that side.
 
-**Any provider** needs the same four things: `CI_CACHE_URL` and
+**Any provider** needs the same things: `CI_CACHE_URL` and
 `CI_CACHE_SANDBOX_KEY` in the sandbox's environment (a key per provider:
 `mint-sandbox-key.sh <repo> <label>`, `keys.md`), the client installed with
 the engine's `scripts/install-sandbox.sh --ref <sha> [--rust]` (pinned,
 SHA-256 checked; the engine README's "Sandboxes"), the repo cloned at the
-path CI mounts (`/home/user/<repo>`, or the action's `workdir-path`), and
-`bash ~/.ci-cache/ci-cache-env.sh && source ~/.ci-cache.env` before
-building. The rest of this page is the Boat recipe, the provider this was
-built and measured on; most of it (the agent guide, the per-session steps,
-the PR flow) applies anywhere.
+path CI mounts (`/home/user/<repo>`, or the action's `workdir-path`), and one
+first `bash ~/.ci-cache/ci-cache-env.sh && source ~/.ci-cache.env` in the repo.
+After that, the robust wiring is `BASH_ENV=$HOME/.ci-cache/ci-cache-hook.sh` on
+the agent launcher; the fallback is documenting `source ~/.ci-cache.env` for
+every shell that builds. The rest of this page is the Boat recipe, the provider
+this was built and measured on; most of it (the launcher hook, the agent guide,
+the per-session steps, the PR flow) applies anywhere.
 
 ## Contents
 - What a Boat sandbox has
@@ -46,10 +48,12 @@ Measured with Boat CLI 1.0.92 on a `default` sandbox:
   still match: in CI, a re-downloaded copy of the same release got 100 %
   hits, since sccache doesn't hash the toolchain's path. Not measured in a
   sandbox yet.
-- **No startup hook.** Nothing in an environment runs when a sandbox
+- **No Boat startup hook.** Nothing in a Boat environment runs when a sandbox
   starts. `boat new --setup-file` runs a script, but it's a flag on one
-  CLI create. Nobody has checked whether sandboxes started from the
-  dashboard can get one. The repo's agent guide is the hook (below).
+  CLI create. That is separate from the shell hook below: when the agent
+  launcher sets `BASH_ENV`, bash itself sources `ci-cache-hook.sh` before every
+  non-interactive command. Without a launcher that can set it, the repo's agent
+  guide is the fallback.
 - Environment variables (`set-var`) reach every shell and `boat exec`.
 - Secret files (`set-file <env> <path>`) land at `/home/user/<path>`. Boat
   creates the parent directories and writes the file **mode 644**, so run
@@ -83,10 +87,14 @@ It does, in order:
    subshell. The key is set again even if it is already there: a value
    can't be compared without printing it, and after a rotation the
    environment holds a stale key.
-4. **Deliver two files** into `~/.ci-cache/` (`--dir` changes it):
-   - `ci-cache-env.sh`, from the engine checkout (`CI_CACHE_REPO`, or the
-     clone the skill lives in). Keep that checkout on `main`: the header line prints
-     the commit it delivers, with `+local changes` when the file is dirty.
+4. **Deliver four files** into `~/.ci-cache/` (`--dir` changes it):
+   - `ci-cache-env.sh` and `ci-cache-hook.sh`, from the engine checkout
+     (`CI_CACHE_REPO`, or the clone the skill lives in). Keep that checkout on
+     `main`: the header line prints the commit it delivers, with `+local changes`
+     when `ci-cache-env.sh` is dirty. `ci-cache-hook.sh` is the file a launcher
+     points `BASH_ENV` at; Boat only has to store it, not run it.
+   - `cache-fingerprint.sh`, from the same checkout. `ci-cache-env.sh` uploads
+     its output so branch CI can compare cache keys.
    - `install-sccache.sh`, from this skill's
      `templates/sandbox-install-sccache.sh`. It installs sccache 0.19.0 into
      `~/.local/bin` after checking its SHA-256. It does nothing when that
@@ -103,12 +111,14 @@ repo:        acme/widgets
 Boat env:    widgets (argument)
 key:         CI_CACHE_SANDBOX_KEY from CI_CACHE_SANDBOX_KEY_WIDGETS in ~/.config/ci-cache/keys.env
 files:       /path/to/ci-cache/scripts/ci-cache-env.sh (1a2b3c4) -> /home/user/.ci-cache/ci-cache-env.sh
+             /path/to/ci-cache/scripts/ci-cache-hook.sh -> /home/user/.ci-cache/ci-cache-hook.sh
+             /path/to/ci-cache/scripts/cache-fingerprint.sh -> /home/user/.ci-cache/cache-fingerprint.sh
              <skill-dir>/templates/sandbox-install-sccache.sh -> /home/user/.ci-cache/install-sccache.sh
 
 state before:
   version: 8
   variables: CI_CACHE_URL, CI_CACHE_SANDBOX_KEY, RUSTFLAGS, CARGO_TERM_COLOR
-  secret files: .ci-cache/ci-cache-env.sh
+  secret files: .ci-cache/ci-cache-env.sh, .ci-cache/ci-cache-hook.sh
   live sandboxes: 1
   CI_CACHE_SANDBOX_KEY: set (will be set again)
 
@@ -151,28 +161,43 @@ its paths first (`jq '[paths | map(tostring) | join(".")] | unique'`), never
 its values. A write's answer goes through a filter too
 (`{success, versionNumber}`), not straight to the terminal.
 
-## Making agents use it: the repo's agent guide
+## Making agents use it: BASH_ENV, then the repo's agent guide
 
-Since nothing runs at startup, the repo's `AGENTS.md`/`CLAUDE.md` tells the
-agent what to run. Keep it to a few lines, in the repo's language. Gate it
-on the sandbox, so it is a no-op on a laptop:
+The robust wiring is on whatever launches the agent, not in the repo:
+
+```bash
+BASH_ENV=$HOME/.ci-cache/ci-cache-hook.sh
+```
+
+In T3 Code on Boat, use t3-boat-sentinel's per-project `bashEnv` field once it
+ships. Bash sources the hook before every non-interactive `bash -c`. The hook is
+silent, preserves the command's exit status and shell options, serializes renewal
+with `~/.ci-cache.env.lock`, caps it at 5 s and backs off for 5 min after a
+failure (`~/.ci-cache.env.hook-backoff`); redacted diagnostics go to the 16
+KiB-capped `~/.ci-cache/hook.log` (mode 600). If the two ci-cache variables are
+absent, it parses only their `export` lines from `/run/ascii-secrets/env.sh`
+(`CI_CACHE_HOOK_SECRETS_FILE` overrides it) and never executes that file.
+
+The first session still comes from the repo's `AGENTS.md`/`CLAUDE.md`: keep it
+to a few lines, in the repo's language, gated on the sandbox so it is a no-op on
+a laptop:
 
 - Rust repo (`CLAUDE.md`):
   ```
   bash ~/.ci-cache/install-sccache.sh && bash ~/.ci-cache/ci-cache-env.sh
   ```
-  then `source ~/.ci-cache.env` in every shell that runs cargo. Agent
-  shells don't keep exports between calls. It also says not to override
-  `RUSTFLAGS` or `CARGO_*`: the environment already matches CI.
-- Turbo repo (`AGENTS.md`): `bash ~/.ci-cache/ci-cache-env.sh`,
-  then `source ~/.ci-cache.env` before Turbo. Run tests with
-  `TURBO_CACHE=local:rw` when CI does: in one onboarded repo the tests read
-  files Turbo doesn't hash, so a remote hit could replay a stale pass.
+  Without a launcher `BASH_ENV`, then `source ~/.ci-cache.env` in every shell
+  that runs cargo. Agent shells don't keep exports between calls. It also says
+  not to override `RUSTFLAGS` or `CARGO_*`: the environment already matches CI.
+- Turbo repo (`AGENTS.md`): `bash ~/.ci-cache/ci-cache-env.sh`.
+  Without a launcher `BASH_ENV`, then `source ~/.ci-cache.env` before Turbo.
+  Run tests with `TURBO_CACHE=local:rw` when CI does: in one onboarded repo the
+  tests read files Turbo doesn't hash, so a remote hit could replay a stale pass.
 
 Both say: only in a sandbox (`~/.ci-cache/` present; in Boat, `BOAT_ID`
-set), `source ~/.ci-cache.env` in every shell that builds (it renews the
-session by itself), work on the PR's head branch, and rebase onto
-`origin/main` before the final build.
+set), work on the PR's head branch, and rebase onto `origin/main` before the
+final build. The manual `source ~/.ci-cache.env` flow remains the documented
+fallback when the launcher can't set `BASH_ENV`.
 
 ## Per session: refresh, branch, rebase
 
