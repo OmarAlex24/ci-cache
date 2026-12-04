@@ -61,9 +61,9 @@ monorepo):
     the engine's `new-key.mjs` and merges it into the local key files,
     without printing it.
   - `connect-sandbox.sh` (Boat): wires a repo's Boat environment (both
-    variables from stdin, the session script, `cache-fingerprint.sh` and an
-    sccache installer as secret files, `boat env upgrade`), printing names
-    only.
+    variables from stdin, the session script, the `BASH_ENV` hook,
+    `cache-fingerprint.sh` and an sccache installer as secret files,
+    `boat env upgrade`), printing names only.
   - `fingerprint-diff.sh`: diffs a sandbox fingerprint against a CI run's
     log and marks every difference that breaks cache keys (an identical
     copy of the engine's `scripts/fingerprint-diff.sh`, which the setup

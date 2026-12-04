@@ -27,7 +27,7 @@ getting that parity and proving it with numbers.
 | --- | --- |
 | `scripts/audit-cache.sh` | Stack detection, cache steps in the workflows, Actions cache usage vs the 10 GB limit. Run first. |
 | `scripts/mint-sandbox-key.sh` | Mint a sandbox key (one per repo and label: a provider or machine pool) and merge it into the local key files without printing it. |
-| `scripts/connect-sandbox.sh` | Boat only: wire a repo's Boat environment (both variables from stdin, `ci-cache-env.sh`, `cache-fingerprint.sh` and the sccache installer as secret files, `boat env upgrade`). Names only, `--dry-run`. Other providers use the engine's `scripts/install-sandbox.sh`. |
+| `scripts/connect-sandbox.sh` | Boat only: wire a repo's Boat environment (both variables from stdin, `ci-cache-env.sh`, `ci-cache-hook.sh`, `cache-fingerprint.sh` and the sccache installer as secret files, `boat env upgrade`). Names only, `--dry-run`. Other providers use the engine's `scripts/install-sandbox.sh`. |
 | `scripts/fingerprint-diff.sh` | Diff two cache fingerprints by hand; flags the lines that break keys. The setup action already does this on every branch-tier job. |
 | `scripts/cache-stats.sh` | Read `/v1/stats` and `/v1/stats/branches` (sandbox→CI reuse per branch). |
 | `scripts/job-durations.sh` | First-attempt job durations from the jobs API, with the median; `--compare <date or commit>` prints a before/after markdown table. Identical copy of the engine's. |
@@ -210,19 +210,26 @@ its agent opens a session; no provider runs it for you. Wire both ends:
 4. **Parity.** Copy the CI values of every variable that enters the keys
    into the sandbox's environment, for example `RUSTFLAGS` and
    `CARGO_TERM_COLOR`.
-5. **The agent guide.** In the repo's `AGENTS.md`/`CLAUDE.md`, a few lines:
+5. **The shell hook.** If the agent launcher can set environment variables on
+   the agent process, give it `BASH_ENV=$HOME/.ci-cache/ci-cache-hook.sh`
+   (in T3 Code on Boat, t3-boat-sentinel's per-project `bashEnv` field once
+   that field ships). Every fresh non-interactive bash then loads the session
+   silently and renews it with a lock, a 5 s cap and a 5 min failure backoff.
+   The first session still comes from running `ci-cache-env.sh` once in the repo.
+6. **The agent guide.** In the repo's `AGENTS.md`/`CLAUDE.md`, a few lines:
    - when `~/.ci-cache/` is present, run
      `bash ~/.ci-cache/ci-cache-env.sh && source ~/.ci-cache.env` on the
      PR's branch;
-   - `source ~/.ci-cache.env` in every shell that builds (it renews the
-     session after a `git switch` and before the 6 h expiry);
+   - without a launcher `BASH_ENV`, `source ~/.ci-cache.env` in every shell
+     that builds (it renews the session after a `git switch` and before the
+     6 h expiry);
    - rebase onto `origin/main` before the final build.
-6. **Verify with one sandbox**: build, rebuild after `cargo clean`, and read
+7. **Verify with one sandbox**: build, rebuild after `cargo clean`, and read
    `/v1/stats/branches`.
 
 **Boat recipe.** `scripts/connect-sandbox.sh <owner/repo> [env]
 [--label L]`, first with `--dry-run`, does 1 and 2 for a Boat environment:
-both variables from stdin, `~/.ci-cache/ci-cache-env.sh`,
+both variables from stdin, `~/.ci-cache/ci-cache-env.sh`, `ci-cache-hook.sh`,
 `cache-fingerprint.sh` and `install-sccache.sh` as secret files, then
 `boat env upgrade`. Boat clones at `/home/user/<repo>`, the action's
 default. A repo without an environment needs `--create-env`; never use
@@ -337,8 +344,6 @@ template. → `references/sandbox.md`.
 
 ## Not built yet
 
-- A startup hook in sandboxes. Agents open the session because the repo's
-  agent guide says so; nothing runs it for them.
 - The toolchain rename in sandboxes. Each sandbox downloads the pinned
   release once; `ci-cache-env.sh` could rename the image's `stable` like
   CI does.

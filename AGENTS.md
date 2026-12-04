@@ -37,9 +37,10 @@ and by PR CI (GitHub OIDC). Metrics are a read-only JSON API (`/v1/stats*`, `rk_
    replaces the whole map), give the sandbox `CI_CACHE_URL` and `CI_CACHE_SANDBOX_KEY`, and
    install the client with `scripts/install-sandbox.sh` (pinned by ref, SHA-256 checked;
    README "Sandboxes"). In Boat, `skill/ci-cache/scripts/connect-sandbox.sh` does all of it.
-   The agent runs `bash ~/.ci-cache/ci-cache-env.sh && source ~/.ci-cache.env` on its
-   branch; if the sandbox clones elsewhere than `/home/user/<repo>`, set the action's
-   `workdir-path` to that path.
+   The agent runs `bash ~/.ci-cache/ci-cache-env.sh && source ~/.ci-cache.env` once on its
+   branch; a launcher that can set `BASH_ENV=$HOME/.ci-cache/ci-cache-hook.sh` covers later
+   shells, otherwise they source `~/.ci-cache.env` manually. If the sandbox clones elsewhere
+   than `/home/user/<repo>`, set the action's `workdir-path` to that path.
 4. Verify: the setup log says `ci-cache: session rama` on a PR, the job summary has the
    ci-cache table, and the second run on the same branch shows sccache/Turbo hits.
 
@@ -68,7 +69,7 @@ and by PR CI (GitHub OIDC). Metrics are a read-only JSON API (`/v1/stats*`, `rk_
 | `src/stats/` | `/v1/stats`, `/v1/stats/branches`, `/v1/stats/repos` (AE SQL API) |
 | `setup/` | the composite GitHub Action (`action.yml` + `setup.sh` + `fingerprint-compare.sh`) |
 | `report/` | the report action (`action.yml` + `report.sh`): a job summary table at the end of the job |
-| `scripts/` | `bootstrap.sh` (deploy your own instance), `ci-cache-env.sh` (sandbox side), `install-sandbox.sh` (installs it, SHA-256 checked; `--check-sums` after changing a file it installs), `cache-fingerprint.sh`, `fingerprint-diff.sh` and `job-durations.sh` (the skill keeps identical copies), `new-key.mjs`, `mint-session.mjs`, `e2e/` |
+| `scripts/` | `bootstrap.sh` (deploy your own instance), `ci-cache-env.sh` (sandbox side), `ci-cache-hook.sh` (silent `BASH_ENV` loader for agent shells), `install-sandbox.sh` (installs them, SHA-256 checked; `--check-sums` after changing a file it installs), `cache-fingerprint.sh`, `fingerprint-diff.sh` and `job-durations.sh` (the skill keeps identical copies), `new-key.mjs`, `mint-session.mjs`, `e2e/` |
 | `test/` | vitest in the Workers runtime (`@cloudflare/vitest-pool-workers`) |
 | `skill/ci-cache/` | Claude Code skill that onboards other repos onto this engine; a plugin (`.claude-plugin/plugin.json`) listed by the repo's marketplace (`.claude-plugin/marketplace.json`; `claude plugin validate .`) |
 | `openapi.yaml` | the API contract; keep it in sync with `src/` |
@@ -163,7 +164,8 @@ ref=v1.0.0   # a release tag (immutable) or a full commit SHA
 curl -fsSL "https://raw.githubusercontent.com/OmarAlex24/ci-cache/$ref/scripts/install-sandbox.sh" |
   bash -s -- --ref "$ref" [--rust]
 bash ~/.ci-cache/ci-cache-env.sh && source ~/.ci-cache.env
-# later shells: source ~/.ci-cache.env (it renews on a git switch and before the 6 h expiry)
+# later agent shells: the launcher can use BASH_ENV=$HOME/.ci-cache/ci-cache-hook.sh;
+# otherwise source ~/.ci-cache.env in each one (it renews on a git switch and before the 6 h expiry)
 ```
 
 Sandbox and CI must build at the same absolute path: `/home/user/<repo>` by default, or the

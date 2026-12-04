@@ -19,6 +19,7 @@
 #   CI_CACHE_BRANCH    branch to use (if HEAD is detached or you want another one); the
 #                      file then keeps that branch and only renews on expiry
 #   CI_CACHE_ENV_FILE  where to write the exports (default ~/.ci-cache.env)
+#   CI_CACHE_RENEWAL_TIMEOUT  seconds cap for a renewal (set by ci-cache-hook.sh)
 #   CI_CACHE_FINGERPRINT=false  don't upload the cache fingerprint (see below)
 #   CI_CACHE_FINGERPRINT_SCRIPT path to cache-fingerprint.sh (default: next to this script)
 #
@@ -76,7 +77,11 @@ fp=$(mktemp)
 new_env=""
 trap 'rm -f "$tmp" "$fp" ${new_env:+"$new_env"}' EXIT
 # The key goes through stdin (-H @-) so it doesn't show up in the process list.
-status=$(printf 'Authorization: Bearer %s\n' "$key" | curl -sS --retry 3 -X POST \
+curl_timeout=()
+if [[ ${CI_CACHE_RENEWAL_TIMEOUT:-} =~ ^[0-9]+$ && $CI_CACHE_RENEWAL_TIMEOUT -gt 0 ]]; then
+  curl_timeout=(--max-time "$CI_CACHE_RENEWAL_TIMEOUT")
+fi
+status=$(printf 'Authorization: Bearer %s\n' "$key" | curl -sS --retry 3 "${curl_timeout[@]}" -X POST \
   -H @- -H 'content-type: application/json' --data "$body" \
   -o "$tmp" -w '%{http_code}' "$url/v1/session") || fail "could not reach $url"
 if [[ $status != 200 ]]; then
@@ -131,7 +136,17 @@ if [ -n "$_cce_why" ]; then
   echo "ci-cache: renewing the session: $_cce_why" >&2
   _cce_pin=
   if [ "$_cce_pinned" = 1 ]; then _cce_pin=$_cce_branch; fi
-  if [ -r "$_cce_script" ] && CI_CACHE_URL="${CI_CACHE_URL:-$_cce_url}" CI_CACHE_ENV_FILE="$_cce_file"     CI_CACHE_BRANCH="$_cce_pin" bash "$_cce_script" "$_cce_dir" >&2; then
+  _cce_timeout=${CI_CACHE_RENEWAL_TIMEOUT:-0}
+  case $_cce_timeout in ''|*[!0-9]*) _cce_timeout=0 ;; esac
+  _cce_ok=1
+  if [ ! -r "$_cce_script" ]; then
+    _cce_ok=0
+  elif [ "$_cce_timeout" -gt 0 ] && command -v timeout >/dev/null 2>&1; then
+    CI_CACHE_URL="${CI_CACHE_URL:-$_cce_url}" CI_CACHE_ENV_FILE="$_cce_file"     CI_CACHE_BRANCH="$_cce_pin" timeout "$_cce_timeout" bash "$_cce_script" "$_cce_dir" >&2 || _cce_ok=0
+  else
+    CI_CACHE_URL="${CI_CACHE_URL:-$_cce_url}" CI_CACHE_ENV_FILE="$_cce_file"     CI_CACHE_BRANCH="$_cce_pin" bash "$_cce_script" "$_cce_dir" >&2 || _cce_ok=0
+  fi
+  if [ "$_cce_ok" = 1 ]; then
     _CI_CACHE_SOURCING=1
     . "$_cce_file"
     unset _CI_CACHE_SOURCING
@@ -141,10 +156,10 @@ if [ -n "$_cce_why" ]; then
   echo "ci-cache: builds won't use the remote cache. Fix it, then: bash $_cce_script $_cce_dir && . $_cce_file" >&2
   unset TURBO_API TURBO_TOKEN TURBO_TEAM SCCACHE_WEBDAV_ENDPOINT SCCACHE_WEBDAV_TOKEN
   if command -v sccache >/dev/null 2>&1; then sccache --stop-server >/dev/null 2>&1 || :; fi
-  unset _cce_dir _cce_branch _cce_pinned _cce_exp _cce_script _cce_file _cce_url _cce_why _cce_now _cce_pin
+  unset _cce_dir _cce_branch _cce_pinned _cce_exp _cce_script _cce_file _cce_url _cce_why _cce_now _cce_pin _cce_timeout _cce_ok
   return 1
 fi
-unset _cce_dir _cce_branch _cce_pinned _cce_exp _cce_script _cce_file _cce_url _cce_why _cce_now _cce_pin
+unset _cce_dir _cce_branch _cce_pinned _cce_exp _cce_script _cce_file _cce_url _cce_why _cce_now _cce_pin _cce_timeout _cce_ok
 RENEW
   printf '%s' "$renew"
   echo "export TURBO_API='$url'"

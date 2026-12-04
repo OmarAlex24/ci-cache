@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Installs ci-cache's sandbox side into ~/.ci-cache/ on any machine where an agent builds:
-# ci-cache-env.sh (the session and the exports), cache-fingerprint.sh (uploaded after each
-# session so CI can compare it) and, with --rust, the sccache installer, which it then runs.
+# ci-cache-env.sh (the session and the exports), ci-cache-hook.sh (BASH_ENV for agent
+# shells), cache-fingerprint.sh (uploaded after each session so CI can compare it) and,
+# with --rust, the sccache installer, which it then runs.
 # Every file is checked against the SHA-256 below before anything is installed.
 #
 #   ref=<commit SHA of OmarAlex24/ci-cache>   # pin a full SHA (or, later, a release tag)
@@ -28,7 +29,8 @@ set -euo pipefail
 # SHA-256 of each file at the same commit as this script. `pnpm lint:sh` runs --check-sums,
 # so a change to one of these files has to update its line here in the same commit.
 SUMS='
-fd5e2a93a2170661e0b51d415cf353ac1386cd89b9f96e16a67a49037cdacee0  scripts/ci-cache-env.sh
+dd3e89b005232aaad55f8f1299104a077e2046f878fe7d3a8d82ded3b08abfec  scripts/ci-cache-env.sh
+5b8386b34ae70f79c2075b22b6d0ab9922c870991dac8d6a6134e5d8c7faf77c  scripts/ci-cache-hook.sh
 c4b30c3df9879062d7a39f5ae54f7473d6f75a098c267f648f8dde05bc3bba86  scripts/cache-fingerprint.sh
 6947523353bf7138b50b67bff3d8771d437a366c7f59dc0839a2e86db36a078c  skill/ci-cache/templates/sandbox-install-sccache.sh
 '
@@ -104,12 +106,13 @@ fetch() { # <path in the repo> <name in $tmp>
     fail "$path does not match its SHA-256 (expected ${want:-none}, got $got): nothing installed. Is --ref the same commit as this installer?"
 }
 fetch scripts/ci-cache-env.sh ci-cache-env.sh
+fetch scripts/ci-cache-hook.sh ci-cache-hook.sh
 fetch scripts/cache-fingerprint.sh cache-fingerprint.sh
 if $rust; then fetch skill/ci-cache/templates/sandbox-install-sccache.sh install-sccache.sh; fi
 
 mkdir -p "$dest"
 installed=""
-for name in ci-cache-env.sh cache-fingerprint.sh install-sccache.sh; do
+for name in ci-cache-env.sh ci-cache-hook.sh cache-fingerprint.sh install-sccache.sh; do
   [[ -f $tmp/$name ]] || continue
   install -m 0755 "$tmp/$name" "$dest/$name"
   installed+=" $name"
@@ -123,5 +126,6 @@ fi
 cat <<EOF
 ci-cache: next, with CI_CACHE_URL and CI_CACHE_SANDBOX_KEY in this sandbox's environment, in the repo:
   bash $dest/ci-cache-env.sh && source ~/.ci-cache.env
-then 'source ~/.ci-cache.env' in every shell that builds (it renews the session by itself).
+then either point the agent launcher's BASH_ENV at $dest/ci-cache-hook.sh, or
+'source ~/.ci-cache.env' in every shell that builds (it renews the session by itself).
 EOF

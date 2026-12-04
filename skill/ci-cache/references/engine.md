@@ -139,11 +139,13 @@ Use that line to check the tier.
 ## The sandbox script
 
 `scripts/ci-cache-env.sh` in the engine repo. Inputs are `CI_CACHE_URL` and
-`CI_CACHE_SANDBOX_KEY` (it must start with `sk_`). Two optional variables
+`CI_CACHE_SANDBOX_KEY` (it must start with `sk_`). Optional variables
 change its defaults:
 - `CI_CACHE_BRANCH`: the branch to use. The default is the current git
   branch, and the script fails on a detached HEAD.
 - `CI_CACHE_ENV_FILE`: where to write. The default is `~/.ci-cache.env`.
+- `CI_CACHE_RENEWAL_TIMEOUT`: seconds cap for a renewal. `ci-cache-hook.sh`
+  sets it to 5 around the source it performs.
 
 It sends the key through stdin (`-H @-`), so the key never shows in `ps`.
 

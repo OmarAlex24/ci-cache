@@ -46,7 +46,7 @@ try {
   console.log("1. piped from the pinned ref");
   let r = await piped("ok", `--ref ${REF}`);
   check(r.code === 0, `exits 0${r.code ? `: ${r.out}` : ""}`);
-  for (const f of ["ci-cache-env.sh", "cache-fingerprint.sh"]) {
+  for (const f of ["ci-cache-env.sh", "ci-cache-hook.sh", "cache-fingerprint.sh"]) {
     const installed = join(r.home, ".ci-cache", f);
     check(readFileSync(installed, "utf8") === readFileSync(join(ROOT, "scripts", f), "utf8") && (statSync(installed).mode & 0o111) !== 0, `~/.ci-cache/${f} is the repo's file, executable`);
   }
