@@ -1,0 +1,42 @@
+name: ci-cache prune
+description: >-
+  Prunes this repository's GitHub Actions cache with the job's GITHUB_TOKEN
+  (permissions: actions: write). `pr-closed` deletes the closed pull request's cache scope
+  and its head-branch scope; `sweep` deletes caches of closed pull requests and deleted
+  branches, and superseded entries in the default branch. API failures are warnings, never
+  a red job.
+
+inputs:
+  mode:
+    description: "pr-closed or sweep."
+    required: true
+  dry-run:
+    description: >-
+      true to print what would be deleted without deleting; false to delete. The safe
+      default is true: repositories opt into deletion explicitly after a dry-run.
+    required: false
+    default: "true"
+  pr-number:
+    description: >-
+      Pull request number for pr-closed. Empty (default) reads it from the pull_request
+      event payload.
+    required: false
+    default: ""
+  head-branch:
+    description: >-
+      Head branch name for pr-closed. Empty (default) reads it from the pull_request event
+      payload or the pull request API.
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_DRY_RUN: ${{ inputs.dry-run }}
+        INPUT_PR_NUMBER: ${{ inputs.pr-number }}
+        INPUT_HEAD_BRANCH: ${{ inputs.head-branch }}
+      run: bash "$GITHUB_ACTION_PATH/prune.sh"

@@ -11,7 +11,7 @@
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
     "lint": "oxlint --deny-warnings src test scripts",
-    "test": "vitest run",
+    "test": "vitest run && bash test/prune.test.sh",
     "check": "pnpm typecheck && pnpm lint && pnpm test",
     "cf-typegen": "wrangler types --include-env=false",
     "e2e:turbo": "node scripts/e2e/turbo.mjs",
@@ -24,7 +24,7 @@
     "e2e:fingerprint": "node scripts/e2e/fingerprint.mjs",
     "e2e:report": "node scripts/e2e/report.mjs",
     "e2e:bootstrap": "node scripts/e2e/bootstrap.mjs",
-    "lint:sh": "shellcheck setup/setup.sh setup/fingerprint-compare.sh report/report.sh scripts/ci-cache-env.sh scripts/ci-cache-hook.sh scripts/fingerprint-diff.sh scripts/bootstrap.sh scripts/job-durations.sh scripts/install-sandbox.sh skill/ci-cache/scripts/mint-sandbox-key.sh skill/ci-cache/scripts/connect-sandbox.sh && bash scripts/install-sandbox.sh --check-sums && shellcheck -e SC1091 scripts/cache-fingerprint.sh && cmp scripts/fingerprint-diff.sh skill/ci-cache/scripts/fingerprint-diff.sh && cmp scripts/job-durations.sh skill/ci-cache/scripts/job-durations.sh",
+    "lint:sh": "shellcheck prune/prune.sh test/prune.test.sh setup/setup.sh setup/fingerprint-compare.sh report/report.sh scripts/ci-cache-env.sh scripts/ci-cache-hook.sh scripts/fingerprint-diff.sh scripts/bootstrap.sh scripts/job-durations.sh scripts/install-sandbox.sh skill/ci-cache/scripts/mint-sandbox-key.sh skill/ci-cache/scripts/connect-sandbox.sh && bash scripts/install-sandbox.sh --check-sums && shellcheck -e SC1091 scripts/cache-fingerprint.sh && cmp scripts/fingerprint-diff.sh skill/ci-cache/scripts/fingerprint-diff.sh && cmp scripts/job-durations.sh skill/ci-cache/scripts/job-durations.sh",
     "e2e:durations": "node scripts/e2e/job-durations.mjs",
     "e2e:install": "node scripts/e2e/install-sandbox.mjs",
     "e2e:mint": "node scripts/e2e/mint-sandbox-key.mjs"

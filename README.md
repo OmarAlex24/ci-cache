@@ -746,6 +746,62 @@ need the server alive until then: set `SCCACHE_IDLE_TIMEOUT: "0"` in the job's `
 Turbo summaries are looked for under `working-directory` (default the setup action's
 `workdir`), up to 4 levels deep.
 
+### GitHub Actions cache cleanup: `prune/action.yml`
+
+`setup/` and `report/` use GitHub's cache only indirectly, but the repositories that use them
+also fill the 10 GB per-repository GitHub Actions cache with per-PR copies and superseded
+keys. `prune/` is the composite action that cleans that cache. It uses `gh` and the job's
+`GITHUB_TOKEN`; it needs `actions: write` to delete cache entries, `contents: read` to list
+branches, and `pull-requests: read` to distinguish open from closed pull requests:
+
+```yaml
+permissions:
+  actions: write       # DELETE /actions/caches/<id>
+  contents: read       # list live branches in sweep mode
+  pull-requests: read  # list open pull requests in sweep mode
+```
+
+Modes:
+
+- `pr-closed` (a `pull_request: types: [closed]` trigger): deletes entries scoped to that
+  pull request (`refs/pull/<n>/merge`, and `refs/pull/<n>/head` if present), plus entries
+  scoped to its head branch when it is a branch of the same repository. The number and head
+  branch come from the event payload; `pr-number` and `head-branch` are manual overrides.
+  If neither the event nor the API can prove the pull request is closed, it deletes nothing.
+- `sweep` (a schedule or manual dispatch): deletes entries scoped to a pull request that is
+  not open and entries scoped to a branch that no longer exists. Then, within the default
+  branch's scope only, it keeps the most recently used entry of each key family and deletes
+  the superseded ones. Entries in open pull requests and in other live branches are never
+  selected.
+
+The `dry-run` input defaults to `true`. That safe default is deliberate for a first rollout:
+a repository can dispatch the workflow, read the exact table of what would be deleted, and
+then opt into deletion by passing `dry-run: false` in its schedule and closed-PR jobs. The
+action always logs every selected entry with its key, ref, size and reason, totals before
+and after (projected after, since another job can write a cache concurrently), and a job
+summary. API failures are warnings and exit 0: a cache maintenance problem never turns a
+job red. Invalid input values are configuration errors and do fail the step.
+
+**Key family.** A family is the cache key without its volatile trailing segments. Keys are
+hyphen-delimited. Starting from the right, the action removes:
+
+1. content-digest segments: hexadecimal digests of 32, 40, 64 or 128 characters, or a
+   base64/base64url digest of at least 24 characters (optionally padded with `=`);
+2. one trailing numeric pair `<large-number>-<small-number>` (`<large-number>` four digits or
+   more, `<small-number>` one or two): a GitHub run id plus attempt such as
+   `48153703473-1`, or a calendar bucket such as `2026-50`; after removing it, rule 1 applies
+   again.
+
+For example, `node-modules-v1-Linux-X64-node-v24.23.0-pnpm-11.28.6-<sha256>` and another
+`node-modules-…-<sha256>` are one family, so only the most recently used one survives.
+`go-quality-v1-Linux-X64-go1.27.3-data-home-<sha256>-<sha256>` becomes
+`go-quality-v1-Linux-X64-go1.27.3-data-home`; `golangci-lint-v1-Linux-<sha256>-2026-50`
+becomes `golangci-lint-v1-Linux`; `turbo-verificar-Linux-48153703473-1` becomes
+`turbo-verificar-Linux`; `bun-<base64>` becomes `bun`. Semantic versions with dots are not
+volatile, so `setup-go-…-go-1.27.4` and `playwright-chromium-…-1.60.0` keep them. Stable
+prefixes are never merged: `pnpm-store-v1…` and `pnpm-verified-v1…` are different families.
+If stripping would leave an empty family, the original key is the family.
+
 ### Sandboxes: `scripts/ci-cache-env.sh`
 
 Any machine an agent builds in can share its branch's tier: it needs bash, curl and git,
