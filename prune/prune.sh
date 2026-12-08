@@ -38,7 +38,7 @@ human_bytes() { # <bytes>
 is_digest_segment() { # <segment>
   local s=$1
   [[ $s =~ ^[0-9a-fA-F]{32}$ || $s =~ ^[0-9a-fA-F]{40}$ || $s =~ ^[0-9a-fA-F]{64}$ || $s =~ ^[0-9a-fA-F]{128}$ ]] && return 0
-  ((${#s} >= 24)) && [[ $s =~ ^[A-Za-z0-9+/_]+={0,2}$ ]] && return 0
+  ((${#s} >= 24)) && [[ $s =~ ^[A-Za-z0-9+/_]+={0,2}$ && $s =~ [0-9A-Z+/=_] ]] && return 0
   return 1
 }
 
@@ -303,9 +303,11 @@ main() {
 
     local -A wanted_refs=(["refs/pull/$pr_number/merge"]=1 ["refs/pull/$pr_number/head"]=1)
     scope="refs/pull/$pr_number/{merge,head}"
-    # Fork pull requests have no branch cache scope in this repository. If the owner passes
-    # head-branch explicitly, the exact-ref comparison below is still harmless.
-    if [[ -n $head_branch && ( -z $head_repo || $head_repo == "$repo" || -n ${INPUT_HEAD_BRANCH:-} ) ]]; then
+    # Fork pull requests have no branch cache scope in this repository. Delete the head-branch
+    # scope only when the event/API proves it is a branch of this repository (or the owner
+    # explicitly overrides it): when a fork is deleted head.repo can be null, and guessing
+    # could delete a same-named base-branch cache such as refs/heads/main.
+    if [[ -n $head_branch && ( $head_repo == "$repo" || -n ${INPUT_HEAD_BRANCH:-} ) ]]; then
       wanted_refs["refs/heads/$head_branch"]=1
       scope+=" and refs/heads/$head_branch"
     fi

@@ -94,7 +94,8 @@ case $endpoint in
   'repos/acme/repo/branches?per_page=100') printf 'main\nfeature\nfeature-closed\n' ;;
   'repos/acme/repo/pulls?state=open&per_page=100') printf '201\n' ;;
   'repos/acme/repo') printf 'main\n' ;;
-  'repos/acme/repo/pulls/200') printf 'closed\tfeature-closed\tacme/repo\n' ;;
+  'repos/acme/repo/pulls/200')
+    if [[ ${FAKE_PR_REPO:-same} == fork ]]; then printf 'closed\tfeature-closed\tacme/fork\n'; else printf 'closed\tfeature-closed\tacme/repo\n'; fi ;;
   *) printf 'unexpected endpoint: %s\n' "$endpoint" >&2; exit 1 ;;
 esac
 SH_FAKE
@@ -129,6 +130,10 @@ assert_contains "$closed" 'would delete id=11 ' "pr-closed selects the pull/200/
 assert_contains "$closed" 'would delete id=19 ' "pr-closed selects the head branch scope"
 assert_not_contains "$closed" 'would delete id=12 ' "pr-closed does not touch another pull request"
 assert_not_contains "$closed" 'would delete id=1 ' "pr-closed does not sweep the default branch"
+
+fork_closed=$(FAKE_PR_REPO=fork run_prune pr-closed true 200)
+assert_contains "$fork_closed" 'would delete id=11 ' "fork pr-closed still selects the pull scope"
+assert_not_contains "$fork_closed" 'would delete id=19 ' "fork pr-closed does not guess a same-named base branch"
 
 if ((failures > 0)); then
   printf '%d prune test(s) failed\n' "$failures" >&2

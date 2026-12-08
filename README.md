@@ -765,7 +765,7 @@ Modes:
 
 - `pr-closed` (a `pull_request: types: [closed]` trigger): deletes entries scoped to that
   pull request (`refs/pull/<n>/merge`, and `refs/pull/<n>/head` if present), plus entries
-  scoped to its head branch when it is a branch of the same repository. The number and head
+  scoped to its head branch when the event or API proves it is a branch of the same repository. The number and head
   branch come from the event payload; `pr-number` and `head-branch` are manual overrides.
   If neither the event nor the API can prove the pull request is closed, it deletes nothing.
 - `sweep` (a schedule or manual dispatch): deletes entries scoped to a pull request that is
@@ -786,7 +786,7 @@ job red. Invalid input values are configuration errors and do fail the step.
 hyphen-delimited. Starting from the right, the action removes:
 
 1. content-digest segments: hexadecimal digests of 32, 40, 64 or 128 characters, or a
-   base64/base64url digest of at least 24 characters (optionally padded with `=`);
+   base64/base64url digest of at least 24 characters (optionally padded with `=`) that contains a digit, uppercase letter or digest character;
 2. one trailing numeric pair `<large-number>-<small-number>` (`<large-number>` four digits or
    more, `<small-number>` one or two): a GitHub run id plus attempt such as
    `48153703473-1`, or a calendar bucket such as `2026-50`; after removing it, rule 1 applies
