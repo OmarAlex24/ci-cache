@@ -1,0 +1,7 @@
+node_modules
+dist
+data
+docs
+*.log
+server/*.test.ts
+server/testing.ts
