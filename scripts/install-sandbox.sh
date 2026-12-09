@@ -2,20 +2,22 @@
 # Installs ci-cache's sandbox side into ~/.ci-cache/ on any machine where an agent builds:
 # ci-cache-env.sh (the session and the exports), ci-cache-hook.sh (BASH_ENV for agent
 # shells), cache-fingerprint.sh (uploaded after each session so CI can compare it) and,
-# with --rust, the sccache installer, which it then runs.
+# with --rust, the sccache installer, and with --go, the ci-cache-go installer, which it then runs.
 # Every file is checked against the SHA-256 below before anything is installed.
 #
 #   ref=<commit SHA of OmarAlex24/ci-cache>   # pin a full SHA (or, later, a release tag)
 #   curl -fsSL "https://raw.githubusercontent.com/OmarAlex24/ci-cache/$ref/scripts/install-sandbox.sh" |
-#     bash -s -- --ref "$ref" [--rust]
+#     bash -s -- --ref "$ref" [--rust] [--go]
 #
-#   bash scripts/install-sandbox.sh [--rust]   # from a checkout: copies its own files
+#   bash scripts/install-sandbox.sh [--rust] [--go]   # from a checkout: copies its own files
 #
 # Options:
 #   --ref <sha|tag>  the ref to download the files from; the same one as in the URL above.
 #                    Not needed when run from a checkout (it copies the files next to it).
 #   --rust           also install sccache (Linux x86_64/aarch64, SHA-256 checked, the same
 #                    version CI uses) into ~/.local/bin
+#   --go             also install ci-cache-go (the GOCACHEPROG client, SHA-256 checked)
+#                    into ~/.local/bin
 #   --dir <path>     where to install (default ~/.ci-cache)
 #   --check-sums     (maintainers) exit 1 if the sums below don't match this checkout
 #
@@ -29,10 +31,11 @@ set -euo pipefail
 # SHA-256 of each file at the same commit as this script. `pnpm lint:sh` runs --check-sums,
 # so a change to one of these files has to update its line here in the same commit.
 SUMS='
-dd3e89b005232aaad55f8f1299104a077e2046f878fe7d3a8d82ded3b08abfec  scripts/ci-cache-env.sh
-8f50a818984cb29e1f55a9b37d461d6dd92d48c136c72ad96324f8763cd84c25  scripts/ci-cache-hook.sh
-c4b30c3df9879062d7a39f5ae54f7473d6f75a098c267f648f8dde05bc3bba86  scripts/cache-fingerprint.sh
+8602d152aadab8fd0547dc38047f6a77cbc722536193ff39ab9a5a6f088f043a  scripts/ci-cache-env.sh
+03a06b99487c5735476e9bc0af8465e4a511c115d38b0984d8d2495ebb25dfb5  scripts/ci-cache-hook.sh
+e5b07d7873acfa838cfe9c2986b274642b6472da6971ace3bf534a3e87211738  scripts/cache-fingerprint.sh
 6947523353bf7138b50b67bff3d8771d437a366c7f59dc0839a2e86db36a078c  skill/ci-cache/templates/sandbox-install-sccache.sh
+2ca693b8d55d8bfc01b71be77cc992972be199af63f3adae1572a658c47bfc48  skill/ci-cache/templates/sandbox-install-gocache.sh
 '
 
 fail() {
@@ -50,11 +53,12 @@ expected() { # <path in the repo>
   awk -v p="$1" '$2 == p { print $1 }' <<<"$SUMS"
 }
 
-ref="" rust=false dest=${HOME:?}/.ci-cache check=false
+ref="" rust=false go=false dest=${HOME:?}/.ci-cache check=false
 while (($#)); do
   case $1 in
     --ref) ref=${2:-}; shift 2 ;;
     --rust) rust=true; shift ;;
+    --go) go=true; shift ;;
     --dir) dest=${2:-}; shift 2 ;;
     --check-sums) check=true; shift ;;
     -h | --help) usage ;;
@@ -109,10 +113,11 @@ fetch scripts/ci-cache-env.sh ci-cache-env.sh
 fetch scripts/ci-cache-hook.sh ci-cache-hook.sh
 fetch scripts/cache-fingerprint.sh cache-fingerprint.sh
 if $rust; then fetch skill/ci-cache/templates/sandbox-install-sccache.sh install-sccache.sh; fi
+if $go; then fetch skill/ci-cache/templates/sandbox-install-gocache.sh install-gocache.sh; fi
 
 mkdir -p "$dest"
 installed=""
-for name in ci-cache-env.sh ci-cache-hook.sh cache-fingerprint.sh install-sccache.sh; do
+for name in ci-cache-env.sh ci-cache-hook.sh cache-fingerprint.sh install-sccache.sh install-gocache.sh; do
   [[ -f $tmp/$name ]] || continue
   install -m 0755 "$tmp/$name" "$dest/$name"
   installed+=" $name"
@@ -121,6 +126,13 @@ echo "ci-cache: installed in $dest:$installed (SHA-256 checked)"
 
 if $rust; then
   bash "$dest/install-sccache.sh" || fail "installing sccache failed (above); ci-cache-env.sh still works, for Turbo only"
+fi
+if $go; then
+  if [[ -n $here && -z $ref ]]; then
+    bash "$dest/install-gocache.sh" --from-source "$here" || fail "installing ci-cache-go failed (above); ci-cache-env.sh still works, for Turbo only"
+  else
+    bash "$dest/install-gocache.sh" || fail "installing ci-cache-go failed (above); ci-cache-env.sh still works, for Turbo only"
+  fi
 fi
 
 cat <<EOF

@@ -58,7 +58,7 @@ if [[ -z ${CI_CACHE_HOOK_LOADED:-} ]]; then
     local LC_ALL=C
     local log_file=$1 line secret used=0 max=16384 n
     local -a secrets=()
-    for secret in "${hook_key:-}" "${hook_url:-}" "${TURBO_TOKEN:-}" "${SCCACHE_WEBDAV_TOKEN:-}"; do
+    for secret in "${hook_key:-}" "${hook_url:-}" "${TURBO_TOKEN:-}" "${SCCACHE_WEBDAV_TOKEN:-}" "${CI_CACHE_TOKEN:-}" "${CI_CACHE_GO_TOKEN:-}"; do
       [[ -n $secret ]] && secrets+=("$secret")
     done
     used=$(wc -c <"$log_file" 2>/dev/null) || used=0
@@ -96,11 +96,26 @@ if [[ -z ${CI_CACHE_HOOK_LOADED:-} ]]; then
   _ci_cache_hook_impl() {
     local -
     set +e +u +o pipefail +x
-    local env_file backoff_file lock_file lock_fd="" locked=0 rc
+    local env_file backoff_file lock_file lock_fd="" locked=0 rc auto_init=0 env_script git_root git_branch
     local now=0 failed_at="" env_mtime=0 clear_timeout=0 had_timeout=0 old_timeout=""
     env_file=${CI_CACHE_ENV_FILE:-$HOME/.ci-cache.env}
     backoff_file=$env_file.hook-backoff
     lock_file=$env_file.lock
+
+    # Disposable VMs often start a shell in the checkout before anybody has sourced the
+    # env file. With the URL/key available, a readable installer copy, and a named git
+    # branch, bootstrap it once here. CI_CACHE_AUTO_INIT=0 disables that recovery path.
+    if [[ ! -r $env_file ]]; then
+      if [[ ${CI_CACHE_AUTO_INIT:-1} != 0 && -n ${CI_CACHE_URL:-} && -n ${CI_CACHE_SANDBOX_KEY:-} ]]; then
+        env_script=${CI_CACHE_ENV_SCRIPT:-$HOME/.ci-cache/ci-cache-env.sh}
+        if [[ -r $env_script ]] && command -v git >/dev/null 2>&1; then
+          git_root=$(git rev-parse --show-toplevel 2>/dev/null)
+          git_branch=$(git -C "$git_root" symbolic-ref --quiet --short HEAD 2>/dev/null)
+          [[ -n $git_root && -n $git_branch ]] && auto_init=1
+        fi
+      fi
+      ((auto_init)) || return 0
+    fi
 
     # Serialize sourcing because it is what runs the renewal. The wait is bounded: a
     # command must never sit behind a stuck renewal for long. Without the lock it is
@@ -130,12 +145,16 @@ if [[ -z ${CI_CACHE_HOOK_LOADED:-} ]]; then
       [[ $env_mtime =~ ^[0-9]+$ ]] || env_mtime=$(stat -f %m "$env_file" 2>/dev/null)
       [[ $env_mtime =~ ^[0-9]+$ ]] || env_mtime=0
       if [[ $failed_at =~ ^[0-9]+$ ]] && ((now > 0 && now - failed_at < 300 && env_mtime <= failed_at)); then
-        unset TURBO_API TURBO_TOKEN TURBO_TEAM SCCACHE_WEBDAV_ENDPOINT SCCACHE_WEBDAV_TOKEN
+        unset TURBO_API TURBO_TOKEN TURBO_TEAM SCCACHE_WEBDAV_ENDPOINT SCCACHE_WEBDAV_TOKEN CI_CACHE_TOKEN CI_CACHE_GO_URL CI_CACHE_GO_TOKEN GOCACHEPROG
         printf '%s\n' 'ci-cache-hook: renewal is backing off after a failure; session not loaded'
         if ((locked)); then flock -u "$lock_fd" 2>/dev/null; fi
         if [[ -n $lock_fd ]]; then exec {lock_fd}>&-; fi
         return 0
       fi
+    fi
+
+    if [[ ! -r $env_file ]]; then
+      CI_CACHE_RENEWAL_TIMEOUT=5 CI_CACHE_ENV_FILE="$env_file" bash "$env_script" "$git_root"
     fi
 
     # The renewal is a child `bash ci-cache-env.sh` from inside the env file. This cap is
@@ -183,7 +202,6 @@ if [[ -z ${CI_CACHE_HOOK_LOADED:-} ]]; then
     home=${HOME:-}
     [[ -n $home ]] || return 0
     env_file=${CI_CACHE_ENV_FILE:-$home/.ci-cache.env}
-    [[ -f $env_file && -r $env_file ]] || return 0
 
     secrets_file=${CI_CACHE_HOOK_SECRETS_FILE:-/run/ascii-secrets/env.sh}
     if [[ -z ${CI_CACHE_URL:-} ]]; then

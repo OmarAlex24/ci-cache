@@ -1,0 +1,90 @@
+name: release-go
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version string to bake into test builds (without the leading v)
+        required: false
+        default: dev
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+          - goos: darwin
+            goarch: amd64
+          - goos: darwin
+            goarch: arm64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.2"
+          cache: false
+      - name: Build static ci-cache-go
+        working-directory: cmd/ci-cache-go
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          VERSION: ${{ github.event.inputs.version || github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${VERSION#v}"
+          out="../../dist/ci-cache-go_${version}_${GOOS}_${GOARCH}"
+          mkdir -p ../../dist
+          go build -trimpath -ldflags "-s -w -X main.version=${version}" -o "$out" .
+      - name: Package tarball
+        env:
+          VERSION: ${{ github.event.inputs.version || github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${VERSION#v}"
+          name="ci-cache-go_${version}_${{ matrix.goos }}_${{ matrix.goarch }}"
+          mkdir -p "package/${name}"
+          cp "dist/${name}" "package/${name}/ci-cache-go"
+          chmod 0755 "package/${name}/ci-cache-go"
+          tar -C "package/${name}" -czf "dist/${name}.tar.gz" ci-cache-go
+          rm -rf package "dist/${name}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci-cache-go-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/*.tar.gz
+          retention-days: 7
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: ci-cache-go-*
+          merge-multiple: true
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir release
+          mv artifacts/*.tar.gz release/
+          (cd release && sha256sum *.tar.gz > SHA256SUMS)
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "ci-cache $TAG" --generate-notes
+          fi
+          gh release upload "$TAG" release/* --clobber

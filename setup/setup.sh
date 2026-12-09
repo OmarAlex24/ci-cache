@@ -8,6 +8,7 @@ set -euo pipefail
 DEFAULT_SCCACHE_VERSION=0.19.0
 DEFAULT_SCCACHE_SHA256_X86_64=aa73c7270c997894038c0d8f0d297865f57569e1687883322bc431713d4bb9dd
 DEFAULT_SCCACHE_SHA256_AARCH64=3e47fc4a71b1ddd1b4294a0de9d34498922fdf41e3cd0bda5df3954e3d6deb9d
+DEFAULT_GOCACHE_VERSION=1.2.0
 
 fail() {
   echo "::error title=ci-cache::$*"
@@ -70,6 +71,9 @@ repo_name=${GITHUB_REPOSITORY#*/}
 {
   echo "TURBO_API=$url"
   echo "TURBO_TOKEN=$token"
+  # PR 2's universal cache clients reuse this session. The values are masked above.
+  echo "CI_CACHE_URL=$url"
+  echo "CI_CACHE_TOKEN=$token"
   # turbo requires a team; the Worker ignores it (the prefix comes from the token).
   echo "TURBO_TEAM=$repo_name"
   # On a 403 turbo turns off the remote cache for the whole run: main-ro uses it read-only.
@@ -85,6 +89,10 @@ echo "ci-cache: session $tier (branch $branch) until $expires"
 has_rust=false
 if [[ -n $(find "$GITHUB_WORKSPACE" -maxdepth 3 -name Cargo.toml -not -path '*/node_modules/*' -not -path '*/target/*' -print -quit) ]]; then
   has_rust=true
+fi
+has_go=false
+if [[ -n $(find "$GITHUB_WORKSPACE" -maxdepth 3 -name go.mod -not -path '*/node_modules/*' -not -path '*/target/*' -not -path '*/.git/*' -print -quit) ]]; then
+  has_go=true
 fi
 
 # 3. Working directory: the path the sandboxes build in (workdir-path; by default
@@ -182,6 +190,121 @@ if [[ $want_sccache == true ]]; then
     echo "ci-cache: sccache $version ready"
   else
     echo "::warning::ci-cache: sccache did not start against the remote cache; this run builds without sccache"
+  fi
+fi
+
+
+# 5. ci-cache-go (GOCACHEPROG), opt-in. Installation and startup problems only disable Go
+# caching; they never fail the job.
+sha256_of_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
+go_is_modern() {
+  command -v go >/dev/null 2>&1 || return 1
+  local version major minor
+  version=$(go version 2>/dev/null | sed -n 's/^go version go\([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -n 1)
+  [[ $version =~ ^([0-9]+)\.([0-9]+)$ ]] || return 1
+  major=${BASH_REMATCH[1]}
+  minor=${BASH_REMATCH[2]}
+  ((major > 1 || (major == 1 && minor >= 24)))
+}
+
+gocache_platform() {
+  case $(uname -s) in
+    Linux) goos=linux ;;
+    Darwin) goos=darwin ;;
+    *) return 1 ;;
+  esac
+  case $(uname -m) in
+    x86_64 | amd64) goarch=amd64 ;;
+    aarch64 | arm64) goarch=arm64 ;;
+    *) return 1 ;;
+  esac
+}
+
+install_gocache_release() { # <version> <dest>
+  local version=$1 dest=$2 goos goarch asset sha actual
+  gocache_platform || return 1
+  asset=ci-cache-go_${version}_${goos}_${goarch}.tar.gz
+  sha=${INPUT_GOCACHE_SHA256:-}
+  if [[ -z $sha ]]; then
+    curl -fsSL --retry 3 -o "$tmp/gocache-SHA256SUMS" \
+      "https://github.com/OmarAlex24/ci-cache/releases/download/v$version/SHA256SUMS" || return 1
+    sha=$(awk -v asset="$asset" '$2 == asset { print $1 }' "$tmp/gocache-SHA256SUMS" | head -n 1)
+  fi
+  [[ $sha =~ ^[0-9a-fA-F]{64}$ ]] || return 1
+  curl -fsSL --retry 3 -o "$tmp/$asset" \
+    "https://github.com/OmarAlex24/ci-cache/releases/download/v$version/$asset" || return 1
+  actual=$(sha256_of_file "$tmp/$asset")
+  [[ ${actual,,} == "${sha,,}" ]] || return 1
+  mkdir -p "$tmp/gocache-release"
+  tar -xzf "$tmp/$asset" -C "$tmp/gocache-release" || return 1
+  [[ -f $tmp/gocache-release/ci-cache-go ]] || return 1
+  mkdir -p "$dest"
+  install -m 0755 "$tmp/gocache-release/ci-cache-go" "$dest/ci-cache-go"
+}
+
+install_gocache_build() { # <dest>
+  local dest=$1 source_dir="$GITHUB_ACTION_PATH/../cmd/ci-cache-go"
+  command -v go >/dev/null 2>&1 || return 1
+  [[ -f $source_dir/go.mod ]] || return 1
+  mkdir -p "$dest"
+  (cd "$source_dir" && CGO_ENABLED=0 go build -trimpath -o "$dest/ci-cache-go" .)
+}
+
+want_gocache=${INPUT_GOCACHE:-false}
+case $want_gocache in
+  auto) want_gocache=$has_go ;;
+  true | false) ;;
+  *)
+    echo "::warning title=ci-cache::gocache must be false, true or auto; Go caching is disabled"
+    want_gocache=false
+    ;;
+esac
+if [[ $want_gocache == true ]]; then
+  if ! go_is_modern; then
+    echo "::warning title=ci-cache::ci-cache-go needs Go 1.24 or newer; Go caching is disabled"
+  else
+    go_version=${INPUT_GOCACHE_VERSION:-$DEFAULT_GOCACHE_VERSION}
+    [[ $go_version =~ ^[0-9A-Za-z.+_-]+$ ]] || go_version=$DEFAULT_GOCACHE_VERSION
+    goarch=unknown
+    goos=unknown
+    gocache_platform 2>/dev/null || true
+    go_dest=${RUNNER_TOOL_CACHE:-$HOME/.local/share}/ci-cache-go/$go_version/$goos-$goarch
+    case ${INPUT_GOCACHE_SOURCE:-release} in
+      release) install_cmd=(install_gocache_release "$go_version" "$go_dest") ;;
+      build) install_cmd=(install_gocache_build "$go_dest") ;;
+      *)
+        echo "::warning title=ci-cache::gocache-source must be release or build; Go caching is disabled"
+        install_cmd=()
+        ;;
+    esac
+    if ((${#install_cmd[@]})) && { [[ -x $go_dest/ci-cache-go ]] || "${install_cmd[@]}" >"$tmp/gocache-install.log" 2>&1; }; then
+      stats_dir=${RUNNER_TEMP:-$HOME/.cache}/ci-cache/go-stats
+      mkdir -p "$stats_dir" 2>/dev/null || true
+      {
+        echo "GOCACHEPROG=$go_dest/ci-cache-go"
+        echo "CI_CACHE_GO_URL=$url"
+        echo "CI_CACHE_GO_TOKEN=$token"
+        echo "CI_CACHE_GO_STATS_DIR=$stats_dir"
+        if [[ $tier == main-ro ]]; then echo "CI_CACHE_GO_READONLY=1"; fi
+      } >>"$GITHUB_ENV"
+      if [[ ${INPUT_GOCACHE_TRIMPATH:-true} == true ]]; then
+        goflags=${GOFLAGS:-}
+        case " $goflags " in
+          *" -trimpath "*) ;;
+          *) echo "GOFLAGS=${goflags:+$goflags }-trimpath" >>"$GITHUB_ENV" ;;
+        esac
+      fi
+      echo "ci-cache: ci-cache-go ready ($go_version, ${INPUT_GOCACHE_SOURCE:-release})"
+    else
+      echo "::warning title=ci-cache::could not install ci-cache-go; this run builds without the remote Go cache"
+    fi
   fi
 fi
 

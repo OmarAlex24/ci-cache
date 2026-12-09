@@ -26,6 +26,30 @@ inputs:
       you change sccache-version; for the default version it is already pinned (x86_64 and aarch64).
     required: false
     default: ""
+  gocache:
+    description: >-
+      false (default), true or auto. auto enables the Go build cache when a go.mod exists
+      within depth 3 outside node_modules, target and .git.
+    required: false
+    default: "false"
+  gocache-version:
+    description: ci-cache-go version to install (without the leading v).
+    required: false
+    default: "1.2.0"
+  gocache-sha256:
+    description: Optional SHA-256 override for the ci-cache-go release tarball.
+    required: false
+    default: ""
+  gocache-trimpath:
+    description: true to append -trimpath to GOFLAGS when Go caching is enabled.
+    required: false
+    default: "true"
+  gocache-source:
+    description: >-
+      release (default): download the SHA-256-checked release tarball. build: compile the
+      checkout's cmd/ci-cache-go into RUNNER_TOOL_CACHE when Go is installed (useful before a release).
+    required: false
+    default: release
   mount-workdir:
     description: >-
       Mount the checkout at `workdir-path` (sudo mount --bind), the path your sandboxes
@@ -92,6 +116,11 @@ runs:
         INPUT_SCCACHE: ${{ inputs.sccache }}
         INPUT_SCCACHE_VERSION: ${{ inputs.sccache-version }}
         INPUT_SCCACHE_SHA256: ${{ inputs.sccache-sha256 }}
+        INPUT_GOCACHE: ${{ inputs.gocache }}
+        INPUT_GOCACHE_VERSION: ${{ inputs.gocache-version }}
+        INPUT_GOCACHE_SHA256: ${{ inputs.gocache-sha256 }}
+        INPUT_GOCACHE_TRIMPATH: ${{ inputs.gocache-trimpath }}
+        INPUT_GOCACHE_SOURCE: ${{ inputs.gocache-source }}
         INPUT_MOUNT_WORKDIR: ${{ inputs.mount-workdir }}
         INPUT_WORKDIR_PATH: ${{ inputs.workdir-path }}
         INPUT_TURBO_SUMMARY: ${{ inputs.turbo-summary }}

@@ -4,7 +4,7 @@
 // it, the wrapped command's exit status, renewal backoff when the Worker is unreachable,
 // and the renewal timeout. The test key and session tokens never appear in its output.
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -58,11 +58,11 @@ const proxy = createServer((req, res) => {
 await new Promise((resolve) => proxy.listen(0, "127.0.0.1", resolve));
 const proxyUrl = `http://127.0.0.1:${proxy.address().port}`;
 
-function hookRun(args, { home = join(work, "home"), secretsFile = join(work, "secrets.env"), extraEnv = [] } = {}) {
+function hookRun(args, { home = join(work, "home"), secretsFile = join(work, "secrets.env"), extraEnv = [], cwd = work } = {}) {
   return run(
     "env",
     ["-i", `HOME=${home}`, `BASH_ENV=${HOOK}`, `CI_CACHE_HOOK_SECRETS_FILE=${secretsFile}`, ...extraEnv, "bash", ...args],
-    { cwd: work },
+    { cwd },
   );
 }
 
@@ -129,6 +129,28 @@ try {
   check(r.code === 0 && r.stdout === "" && r.stderr === "", "set -e, set -u and pipefail survive the hook");
   r = await hookRun(["-c", '! declare -F _ci_cache_hook_impl >/dev/null && [[ -z ${_ci_cache_hook_run+x} && -z ${_ci_cache_hook_impl+x} && ${CI_CACHE_HOOK_LOADED:-} == 1 ]]']);
   check(r.code === 0 && r.stdout === "" && r.stderr === "", "leaves only the exported marker, no helper functions or variables");
+
+  console.log("2b. auto-init when ~/.ci-cache.env is absent");
+  const autoHome = join(work, "auto-home");
+  mkdirSync(join(autoHome, ".ci-cache"), { recursive: true });
+  copyFileSync(SCRIPT, join(autoHome, ".ci-cache", "ci-cache-env.sh"));
+  copyFileSync(join(ROOT, "scripts", "cache-fingerprint.sh"), join(autoHome, ".ci-cache", "cache-fingerprint.sh"));
+  r = await hookRun(["-c", 'echo ${TURBO_API:+set}'], { home: autoHome, cwd: repoDir });
+  check(r.code === 0 && r.stdout === "set\n" && r.stderr === "", "the first shell in the checkout bootstraps and loads a session silently");
+  check(existsSync(join(autoHome, ".ci-cache.env")), "auto-init writes ~/.ci-cache.env");
+  check(readFileSync(join(autoHome, ".ci-cache.env"), "utf8").includes("feature/hook-start"), "the bootstrapped session uses the checkout's branch");
+  const disabledHome = join(work, "auto-disabled-home");
+  mkdirSync(join(disabledHome, ".ci-cache"), { recursive: true });
+  copyFileSync(SCRIPT, join(disabledHome, ".ci-cache", "ci-cache-env.sh"));
+  r = await hookRun(["-c", "exit 0"], { home: disabledHome, cwd: repoDir, extraEnv: ["CI_CACHE_AUTO_INIT=0"] });
+  check(r.code === 0 && r.stdout === "" && r.stderr === "" && !existsSync(join(disabledHome, ".ci-cache.env")), "CI_CACHE_AUTO_INIT=0 disables auto-init");
+  const detachedHome = join(work, "auto-detached-home");
+  mkdirSync(join(detachedHome, ".ci-cache"), { recursive: true });
+  copyFileSync(SCRIPT, join(detachedHome, ".ci-cache", "ci-cache-env.sh"));
+  await git("checkout", "-q", "--detach", "HEAD");
+  r = await hookRun(["-c", "exit 0"], { home: detachedHome, cwd: repoDir });
+  check(r.code === 0 && !existsSync(join(detachedHome, ".ci-cache.env")), "a detached HEAD does not auto-init");
+  await git("checkout", "-q", "feature/hook-start");
 
   console.log("3. a branch switch: one renewal across parallel commands");
   await git("checkout", "-q", "-b", "feature/hook-switched");
