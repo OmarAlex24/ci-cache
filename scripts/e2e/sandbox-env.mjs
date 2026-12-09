@@ -47,7 +47,7 @@ async function sandboxEnv({ dir, home, extraEnv = {}, path = process.env.PATH })
     loaded = Object.fromEntries(
       dump.stdout
         .split("\n")
-        .filter((line) => /^(TURBO_|SCCACHE_|CARGO_|RUSTC_)/.test(line))
+        .filter((line) => /^(TURBO_|SCCACHE_|CARGO_|RUSTC_|CI_CACHE_|GOFLAGS|GOCACHEPROG|GOTOOLCHAIN)/.test(line))
         .map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]),
     );
   }
@@ -181,7 +181,26 @@ try {
   s = await source({ pre: "git -C '" + repoDir + "' checkout -q feature/switched;" });
   check(r.code === 0 && s.rc === 0 && s.stderr === "" && claims(s.token).branch === "pinned/branch", "a branch pinned with CI_CACHE_BRANCH is kept: no renewal on a switch");
 
-  console.log("7. a key bound to branch patterns");
+  console.log("7. ci-cache-go exports");
+  const goHome = join(work, "go-home");
+  mkdirSync(join(goHome, ".local", "bin"), { recursive: true });
+  const buildGo = await run("go", ["build", "-trimpath", "-o", join(goHome, ".local", "bin", "ci-cache-go"), "."], {
+    cwd: join(ROOT, "cmd", "ci-cache-go"),
+    env: { ...process.env, GOTOOLCHAIN: process.env.GOTOOLCHAIN || "go1.24.2", CGO_ENABLED: "0" },
+  });
+  check(buildGo.code === 0, "ci-cache-go builds for the sandbox env test");
+  writeFileSync(join(repoDir, "go.mod"), "module example.com/sandboxe2e\n\ngo 1.24\n");
+  await git("checkout", "-q", "-B", "feature/go-exports");
+  r = await sandboxEnv({ dir: repoDir, home: goHome, extraEnv: { GOFLAGS: "-mod=mod" } });
+  check(r.code === 0, "ci-cache-env.sh exits cleanly with ci-cache-go installed");
+  check(r.loaded.CI_CACHE_URL === worker.url && r.loaded.CI_CACHE_TOKEN === r.loaded.TURBO_TOKEN, "exports the protocol-neutral session");
+  check(r.loaded.GOCACHEPROG === join(goHome, ".local", "bin", "ci-cache-go"), "exports GOCACHEPROG from ~/.local/bin");
+  check(r.loaded.CI_CACHE_GO_URL === worker.url && r.loaded.CI_CACHE_GO_TOKEN === r.loaded.TURBO_TOKEN, "exports the Go remote and token");
+  check(r.loaded.GOFLAGS === "-mod=mod -trimpath", "appends -trimpath while respecting GOFLAGS");
+  const systemGo = parseInt((await run("go", ["version"])).stdout.match(/go1\.(\d+)/)?.[1] ?? "99", 10);
+  if (systemGo < 24) check(r.loaded.GOTOOLCHAIN === "auto", "Go <1.24 with go.mod exports GOTOOLCHAIN=auto");
+
+  console.log("8. a key bound to branch patterns");
   r = await sandboxEnv({ dir: repoDir, home, extraEnv: { CI_CACHE_SANDBOX_KEY: boundKey, CI_CACHE_BRANCH: "agent/fix-1" } });
   check(r.code === 0 && claims(r.loaded.TURBO_TOKEN).branch === "agent/fix-1" && claims(r.loaded.TURBO_TOKEN).tier === "rama", "a matching branch gets a rama session");
   r = await sandboxEnv({ dir: repoDir, home, extraEnv: { CI_CACHE_SANDBOX_KEY: boundKey, CI_CACHE_BRANCH: "main" } });
@@ -194,5 +213,8 @@ try {
   process.exitCode = 1;
 } finally {
   await worker.stop();
-  if (!process.env.KEEP) rmSync(work, { recursive: true, force: true });
+  if (!process.env.KEEP) {
+    await run("chmod", ["-R", "u+rwX", work]).catch(() => {});
+    rmSync(work, { recursive: true, force: true });
+  }
 }

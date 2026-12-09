@@ -34,6 +34,7 @@ getting that parity and proving it with numbers.
 | `scripts/machine-class.sh` | iowait and steal of a run from boated-ci's machine samples: classifies the run as `fast` or `slow-io`. |
 | `templates/cached-job.yml` | One job wired for Rust + Turbo + Docker (actionlint-clean). Start from it. |
 | `templates/sandbox-install-sccache.sh` | Installs CI's sccache (0.19.0, SHA-256 checked) in a sandbox; `connect-sandbox.sh` delivers it, and the engine's `install-sandbox.sh --rust` fetches and runs it. |
+| `templates/sandbox-install-gocache.sh` | Installs `ci-cache-go` (SHA-256-checked release, or `--from-source` before a release); the engine's `install-sandbox.sh --go` fetches and runs it. |
 | `references/*.md` | Details; each step below says which one to read. |
 
 The scripts need bash, `jq` and `gh`; `mint-sandbox-key.sh` also needs `node`
@@ -69,7 +70,8 @@ fails if it is unset; `audit-cache.sh` checks the owner against
 - **Sessions:** `POST /v1/session` with a GitHub OIDC token (audience
   `ci-cache`) or a sandbox key. It returns an HMAC session token valid for 6 h.
 - **Protocols:** Turbo at `/v8/artifacts`, WebDAV at `/dav/` for sccache,
-  cache fingerprints at `/v1/fingerprint`. Stats at `/v1/stats` and
+  Go build cache objects at `/v1/go/:actionId` for `GOCACHEPROG`, cache fingerprints at
+  `/v1/fingerprint`. Stats at `/v1/stats` and
   `/v1/stats/branches` take an `rk_…` key. Bad credentials are rate limited
   per IP (429); valid ones never are.
 - **CI side:** the `OmarAlex24/ci-cache/setup@v1` action (session,
@@ -114,7 +116,7 @@ Full detail, with inputs, outputs and every exported variable:
 | Rust deps sources | `Swatinem/rust-cache`, **`~/.cargo` only** | Actions cache | `references/rust.md` |
 | Turbo (TS/JS) | Turbo remote cache through ci-cache `/v8/` | R2 tiers | `references/turbo.md` |
 | Docker images | BuildKit `type=gha`, `mode=max` | Actions cache | `references/docker.md` |
-| Go | nothing in ci-cache yet (v2: `GOCACHEPROG`); keep `setup-go`'s cache | Actions cache | `references/roadmap.md` |
+| Go | `ci-cache-go` (`GOCACHEPROG`) through ci-cache `/v1/go/` | R2 tiers + local L1 | `references/go.md` |
 | pnpm store | no help under the bind mount (EXDEV) | — | `references/turbo.md` |
 
 ## Playbook

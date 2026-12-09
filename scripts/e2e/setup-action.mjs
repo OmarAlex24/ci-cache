@@ -55,8 +55,13 @@ function githubFiles(name) {
 
 const read = (dir, file) => readFileSync(join(dir, file), "utf8");
 
-async function setupOnHost(name, inputs = {}, extraEnv = {}) {
+async function setupOnHost(name, inputs = {}, extraEnv = {}, files = {}) {
   const dir = githubFiles(name);
+  for (const [path, content] of Object.entries(files)) {
+    const target = join(dir, "workspace", path);
+    mkdirSync(join(target, ".."), { recursive: true });
+    writeFileSync(target, content);
+  }
   const env = {
     PATH: process.env.PATH,
     HOME: process.env.HOME,
@@ -74,6 +79,8 @@ async function setupOnHost(name, inputs = {}, extraEnv = {}) {
     INPUT_SCCACHE_SHA256: "",
     INPUT_MOUNT_WORKDIR: "false",
     RUNNER_TEMP: dir,
+    RUNNER_TOOL_CACHE: join(dir, "tool-cache"),
+    GITHUB_ACTION_PATH: join(ROOT, "setup"),
     ...inputs,
     ...extraEnv,
   };
@@ -97,7 +104,7 @@ try {
   const firstPlain = r.stdout.split("\n").findIndex((l) => l && !l.startsWith("::add-mask::"));
   check(firstPlain > r.stdout.split("\n").indexOf(`::add-mask::${SESSION_TOKEN}`), "masks before printing anything else");
   check(
-    read(r.dir, "env") === `TURBO_API=http://127.0.0.1:${port}\nTURBO_TOKEN=${SESSION_TOKEN}\nTURBO_TEAM=demo\nTURBO_RUN_SUMMARY=true\n`,
+    read(r.dir, "env") === `TURBO_API=http://127.0.0.1:${port}\nTURBO_TOKEN=${SESSION_TOKEN}\nCI_CACHE_URL=http://127.0.0.1:${port}\nCI_CACHE_TOKEN=${SESSION_TOKEN}\nTURBO_TEAM=demo\nTURBO_RUN_SUMMARY=true\n`,
     "exports TURBO_API (no trailing slash), TURBO_TOKEN, TURBO_TEAM=repo name and TURBO_RUN_SUMMARY",
   );
   check(read(r.dir, "ci-cache/session") === `tier=main\nbranch=main\nworkdir=${join(r.dir, "workspace")}\n`, "leaves the session state for the report action");
@@ -134,6 +141,41 @@ try {
   r = await setupOnHost("auto-no-rust", { INPUT_SCCACHE: "auto" });
   check(r.code === 0 && !read(r.dir, "env").includes("RUSTC_WRAPPER"), "without Cargo.toml it doesn't set up sccache");
 
+  console.log("4a. gocache=auto builds the client and exports GOCACHEPROG");
+  session("rama", "feature/go");
+  r = await setupOnHost(
+    "gocache-auto",
+    { INPUT_GOCACHE: "auto", INPUT_GOCACHE_SOURCE: "build" },
+    { GOTOOLCHAIN: "go1.24.2", GOFLAGS: "-mod=mod" },
+    { "go.mod": "module example.com/setup\n\ngo 1.24\n" },
+  );
+  check(r.code === 0, `gocache setup exits 0${r.code ? `: ${r.out}` : ""}`);
+  const goEnv = read(r.dir, "env");
+  check(goEnv.includes("CI_CACHE_URL=") && goEnv.includes(`CI_CACHE_TOKEN=${SESSION_TOKEN}`), "exports the protocol-neutral session for later cache clients");
+  check(goEnv.includes("GOCACHEPROG=") && goEnv.includes("CI_CACHE_GO_URL=") && goEnv.includes(`CI_CACHE_GO_TOKEN=${SESSION_TOKEN}`), "exports GOCACHEPROG and the Go session");
+  check(goEnv.includes(`CI_CACHE_GO_STATS_DIR=${join(r.dir, "ci-cache", "go-stats")}`), "exports the Go stats directory under RUNNER_TEMP");
+  check(goEnv.includes("GOFLAGS=-mod=mod -trimpath"), "appends -trimpath without dropping existing GOFLAGS");
+  check(!goEnv.includes("CI_CACHE_GO_READONLY"), "rama is not read-only");
+  check(r.out.includes("ci-cache: ci-cache-go ready"), "logs that ci-cache-go is ready");
+
+  session("main-ro", "main");
+  r = await setupOnHost(
+    "gocache-main-ro",
+    { INPUT_GOCACHE: "true", INPUT_GOCACHE_SOURCE: "build" },
+    { GOTOOLCHAIN: "go1.24.2" },
+    { "go.mod": "module example.com/setup\n\ngo 1.24\n" },
+  );
+  check(r.code === 0 && read(r.dir, "env").includes("CI_CACHE_GO_READONLY=1"), "main-ro exports CI_CACHE_GO_READONLY=1");
+
+  console.log("4b. old Go disables Go caching with a warning, never a failure");
+  session("rama", "feature/old-go");
+  r = await setupOnHost("gocache-old-go", { INPUT_GOCACHE: "true", INPUT_GOCACHE_SOURCE: "build" }, { GOTOOLCHAIN: "local" }, { "go.mod": "module example.com/setup\n\ngo 1.24\n" });
+  if (parseInt((await run("go", ["version"])).stdout.match(/go1\.(\d+)/)?.[1] ?? "99", 10) < 24) {
+    check(r.code === 0 && r.out.includes("ci-cache-go needs Go 1.24 or newer") && !read(r.dir, "env").includes("GOCACHEPROG"), "Go <1.24 warns and leaves GOCACHEPROG unset");
+  } else {
+    check(r.code === 0, "on a modern host Go this smoke test still exits 0");
+  }
+
   console.log("4b. workdir-path validation");
   r = await setupOnHost("bad-workdir-path", { INPUT_WORKDIR_PATH: "relative/path" });
   check(r.code === 0 && r.out.includes("::warning title=ci-cache::workdir-path must be an absolute path") && r.out.includes("using /home/user/demo"), "a relative workdir-path warns and falls back to /home/user/<repo>");
@@ -160,6 +202,10 @@ try {
     console.log("  (no Docker: the sccache install and the mount on Linux are not tested)");
   } else {
     console.log("6. Linux (Docker, ubuntu:24.04): sccache by SHA-256 and mount --bind");
+    // On Linux, bridge networking to the host is often firewalled in nested CI VMs.
+    // Host networking is the same container/localhost boundary Docker for Mac emulates.
+    const dockerHost = process.platform === "linux" ? "127.0.0.1" : "host.docker.internal";
+    const dockerNetwork = process.platform === "linux" ? ["--network", "host"] : ["--add-host=host.docker.internal:host-gateway"];
     const inner = [
       "set -e",
       "apt-get update -qq >/dev/null && apt-get install -y -qq curl jq ca-certificates >/dev/null",
@@ -172,14 +218,14 @@ try {
       "echo '[package]' > /gh/workspace/a/b/Cargo.toml && echo hello > /gh/workspace/marker.txt",
       "export GITHUB_ENV=/gh/env GITHUB_OUTPUT=/gh/output GITHUB_PATH=/gh/path GITHUB_REPOSITORY=acme/demo",
       "export GITHUB_WORKSPACE=/gh/workspace RUNNER_TOOL_CACHE=/opt/hostedtoolcache",
-      `export ACTIONS_ID_TOKEN_REQUEST_URL='http://host.docker.internal:${port}/oidc?api-version=2.0' ACTIONS_ID_TOKEN_REQUEST_TOKEN=req-token`,
-      `export INPUT_URL=http://host.docker.internal:${port} INPUT_AUDIENCE=ci-cache INPUT_SCCACHE=auto INPUT_SCCACHE_VERSION=0.19.0 INPUT_MOUNT_WORKDIR=true`,
+      `export ACTIONS_ID_TOKEN_REQUEST_URL='http://${dockerHost}:${port}/oidc?api-version=2.0' ACTIONS_ID_TOKEN_REQUEST_TOKEN=req-token`,
+      `export INPUT_URL=http://${dockerHost}:${port} INPUT_AUDIENCE=ci-cache INPUT_SCCACHE=auto INPUT_SCCACHE_VERSION=0.19.0 INPUT_MOUNT_WORKDIR=true`,
       "bash /setup/setup.sh",
       'echo "== env"; cat /gh/env; echo "== output"; cat /gh/output; echo "== path"; cat /gh/path',
       'echo "== version"; "$(cat /gh/path)/sccache" --version',
       'echo "== mounted"; cat /home/user/demo/marker.txt',
       `"$(cat /gh/path)/sccache" --stop-server >/dev/null 2>&1 || true; : > /gh/env`,
-      `INPUT_URL=http://host.docker.internal:${port}/broken INPUT_MOUNT_WORKDIR=false bash /setup/setup.sh; echo "== env broken"; cat /gh/env; echo "== end broken"`,
+      `INPUT_URL=http://${dockerHost}:${port}/broken INPUT_MOUNT_WORKDIR=false bash /setup/setup.sh; echo "== env broken"; cat /gh/env; echo "== end broken"`,
       // mount-workdir=auto with Cargo.toml: mounts; target not empty or no passwordless sudo: skips, exit 0.
       `: > /gh/output; GITHUB_REPOSITORY=acme/auto INPUT_MOUNT_WORKDIR=auto INPUT_SCCACHE=false bash /setup/setup.sh; echo "== auto"; cat /gh/output; cat /home/user/auto/marker.txt; echo "== end auto"`,
       `mkdir -p /home/user/full && touch /home/user/full/x && : > /gh/output; GITHUB_REPOSITORY=acme/full INPUT_MOUNT_WORKDIR=auto INPUT_SCCACHE=false bash /setup/setup.sh; echo "== full rc=$?"; cat /gh/output; echo "== end full"`,
@@ -190,14 +236,15 @@ try {
       'echo "== bad sha"; : > /gh/env; rm -rf /opt/hostedtoolcache; INPUT_SCCACHE_SHA256=$(printf "0%.0s" $(seq 64)) bash /setup/setup.sh && echo "DID NOT FAIL" || echo "failed as expected"',
     ].join("\n");
     const res = await run("docker", [
-      "run", "--rm", "--privileged", "--add-host=host.docker.internal:host-gateway",
+      "run", "--rm", "--privileged",
       "-v", `${join(ROOT, "setup")}:/setup:ro`,
+      ...dockerNetwork,
       "ubuntu:24.04", "bash", "-c", inner,
     ]);
     const out = res.stdout + res.stderr;
     if (process.env.VERBOSE) console.log(out);
     check(res.code === 0, "the script runs on Ubuntu");
-    check(out.includes("RUSTC_WRAPPER=sccache") && out.includes(`SCCACHE_WEBDAV_ENDPOINT=http://host.docker.internal:${port}/dav`), "with Cargo.toml it exports RUSTC_WRAPPER and SCCACHE_WEBDAV_ENDPOINT");
+    check(out.includes("RUSTC_WRAPPER=sccache") && out.includes(`SCCACHE_WEBDAV_ENDPOINT=http://${dockerHost}:${port}/dav`), "with Cargo.toml it exports RUSTC_WRAPPER and SCCACHE_WEBDAV_ENDPOINT");
     check(out.includes(`SCCACHE_WEBDAV_TOKEN=${SESSION_TOKEN}`) && out.includes("CARGO_INCREMENTAL=0"), "exports SCCACHE_WEBDAV_TOKEN and CARGO_INCREMENTAL=0");
     check(out.includes("SCCACHE_WEBDAV_DISABLE_CREATE_DIR=true"), "exports SCCACHE_WEBDAV_DISABLE_CREATE_DIR=true");
     check(/== path\n\/opt\/hostedtoolcache\/sccache\/0\.19\.0\/(aarch64|x86_64)\n/.test(out), "adds sccache to GITHUB_PATH from the tool cache");

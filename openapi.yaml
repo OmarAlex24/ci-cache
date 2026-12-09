@@ -2,15 +2,15 @@ openapi: 3.1.0
 info:
   title: ci-cache
   version: 0.1.0
-  summary: CI cache (Turbo and sccache) on Cloudflare R2, with anti-poisoning tiers.
+  summary: CI cache (Turbo, sccache and Go) on Cloudflare R2, with anti-poisoning tiers.
   description: |
-    Cloudflare Worker that stores the Turbo cache (Remote Cache API v8) and the sccache
-    cache (WebDAV) in R2, per repository. The tier (`main`, `main-ro`, `rama`) comes from
+    Cloudflare Worker that stores the Turbo cache (Remote Cache API v8), the sccache
+    cache (WebDAV) and Go build cache objects (`GOCACHEPROG`) in R2, per repository. The tier (`main`, `main-ro`, `rama`) comes from
     the client's identity, never from what it asks for. `rama` is the branch tier; its wire
     value is the fixed identifier `rama`.
 
     Flow: the client exchanges its credential (GitHub Actions OIDC or a sandbox key) for a
-    session token at `POST /v1/session` and uses that token on `/v8/*` and `/dav/*`. Metrics
+    session token at `POST /v1/session` and uses that token on `/v8/*`, `/dav/*` and `/v1/go/*`. Metrics
     (`/v1/stats*`) use separate read-only keys, which don't work for the cache.
 
     All errors are JSON `{ code, message }` with no internal details. Under `/v8/` the error
@@ -35,6 +35,8 @@ tags:
     description: Turborepo Remote Cache API v8.
   - name: sccache
     description: Minimal WebDAV for sccache's webdav backend.
+  - name: go
+    description: Go build cache objects for a GOCACHEPROG client.
   - name: fingerprint
     description: Cache fingerprints, so a branch's CI can compare its cache keys with its sandbox's.
   - name: metrics
@@ -334,6 +336,96 @@ paths:
         "429": { $ref: "#/components/responses/TooManyRequests" }
         "403":
           description: Read-only token (main-ro); sccache switches to read-only mode
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "411": { description: "Missing Content-Length" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+
+  /v1/go/{actionId}:
+    parameters:
+      - name: actionId
+        in: path
+        required: true
+        description: Go action id, as 64 hexadecimal characters (case-insensitive; stored lowercase).
+        schema: { type: string, pattern: "^[0-9a-fA-F]{64}$" }
+    get:
+      tags: [go]
+      summary: Downloads a Go build cache object
+      operationId: downloadGoObject
+      description: |
+        `main` and `main-ro` tiers read `main/<repoId>/go/<actionId>`. The `rama` tier reads
+        `ramas/<repoId>/<branchKey>/go/<actionId>` and, if missing, falls back to `main/`.
+      security: [{ sessionToken: [] }]
+      responses:
+        "200":
+          description: Object body with its output id and optional write time
+          headers:
+            Content-Length: { schema: { type: integer } }
+            x-go-output-id:
+              description: SHA-256 of the body, as 64 lowercase hexadecimal characters
+              schema: { type: string, pattern: "^[0-9a-f]{64}$" }
+            x-go-time-ns:
+              description: Write time as nanoseconds since the Unix epoch
+              schema: { type: string, pattern: "^[0-9]{1,20}$" }
+          content:
+            application/octet-stream:
+              schema: { type: string, contentMediaType: application/octet-stream }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    head:
+      tags: [go]
+      summary: Checks whether a Go build cache object exists (same fallback as GET)
+      operationId: goObjectExists
+      security: [{ sessionToken: [] }]
+      responses:
+        "200":
+          description: Exists; same headers as GET, no body
+          headers:
+            Content-Length: { schema: { type: integer } }
+            x-go-output-id: { schema: { type: string, pattern: "^[0-9a-f]{64}$" } }
+            x-go-time-ns: { schema: { type: string, pattern: "^[0-9]{1,20}$" } }
+        "400": { description: "Invalid action id" }
+        "401": { description: "Missing or invalid token" }
+        "429": { description: "Too many requests without a valid credential from this IP" }
+        "404": { description: "Does not exist" }
+    put:
+      tags: [go]
+      summary: Uploads a Go build cache object
+      operationId: uploadGoObject
+      description: |
+        Writes to the tier's prefix (`main/` or the branch). `main-ro` gets 403. The body is
+        streamed to R2: it requires `Content-Length` (411 if missing) and cannot exceed
+        `MAX_ARTIFACT_BYTES` (100 MB by default). A zero-length object is valid.
+      security: [{ sessionToken: [] }]
+      parameters:
+        - name: Content-Length
+          in: header
+          required: true
+          schema: { type: integer, minimum: 0, maximum: 104857600 }
+        - name: x-go-output-id
+          in: header
+          required: true
+          description: SHA-256 of the body, as 64 hexadecimal characters (stored lowercase).
+          schema: { type: string, pattern: "^[0-9a-fA-F]{64}$" }
+        - name: x-go-time-ns
+          in: header
+          description: Write time as nanoseconds since the Unix epoch; the Worker supplies one if omitted.
+          schema: { type: string, pattern: "^[0-9]{1,20}$" }
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, contentMediaType: application/octet-stream }
+      responses:
+        "201": { description: "Stored" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "403":
+          description: Read-only token (main-ro)
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -754,6 +846,7 @@ components:
           properties:
             turbo: { $ref: "#/components/schemas/Counters" }
             sccache: { $ref: "#/components/schemas/Counters" }
+            go: { $ref: "#/components/schemas/Counters" }
     BranchStats:
       type: object
       required: [branch, sandboxWrites, ciReads, ciHits, ciHitsOnSandboxObjects, reuseAlert]

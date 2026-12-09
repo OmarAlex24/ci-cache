@@ -266,6 +266,8 @@ if [[ -n $domain ]]; then deployed="https://$domain"; fi
 # taking every secret as missing would replace SESSION_SECRET and empty the key maps.
 existing=""
 if ! $dry_run; then
+  # Failure of either the command or the JSON-shape check must fail loudly.
+  # shellcheck disable=SC2015
   existing=$("${wrangler[@]}" secret list --name "$name" --format json 2>/dev/null) && [[ $existing =~ ^[[:space:]]*\[ ]] ||
     fail "could not list the secrets of $name, so none was set (none is overwritten). Check 'wrangler secret list --name $name' and rerun"
 fi

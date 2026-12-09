@@ -103,19 +103,37 @@ case $code in
     ;;
 esac
 
-diff=$(FP_FORMAT=tsv bash "$scripts/fingerprint-diff.sh" "$work/sandbox.txt" "$work/ci.txt" 2>/dev/null)
+# The diff script needs this job's active cache stacks and Go's effective config. GOFLAGS
+# and CGO_ENABLED are read from the CI fingerprint (go env), not just the shell environment.
+ci_goflags=$(sed -n 's/^GOFLAGS:[[:space:]]*//p' "$work/ci.txt" | head -n 1)
+ci_cgo=$(sed -n 's/^CGO_ENABLED:[[:space:]]*//p' "$work/ci.txt" | head -n 1)
+rust_active=0
+go_active=0
+[[ -n ${RUSTC_WRAPPER:-} ]] && rust_active=1
+[[ -n ${GOCACHEPROG:-} ]] && go_active=1
+diff=$(FP_FORMAT=tsv FP_RUST_ACTIVE=$rust_active FP_GO_ACTIVE=$go_active FP_CGO_ENABLED=$ci_cgo FP_GOFLAGS=$ci_goflags   bash "$scripts/fingerprint-diff.sh" "$work/sandbox.txt" "$work/ci.txt" 2>/dev/null)
 rc=$?
 if ((rc > 1)); then
   log "could not compare the fingerprints"
   finish error
 fi
 
-# KEY lines are what sccache hashes. A job without RUSTC_WRAPPER doesn't use sccache (a
-# Turbo-only repo, or sccache off): they go to the "other differences" list, not to warnings.
-sccache_on=${RUSTC_WRAPPER:+yes}
-if [[ -z $sccache_on ]]; then
+# KEY lines are what the active cache stacks hash. Inactive stacks' would-be key lines go
+# to the "other differences" list, not to warnings.
+if ((rust_active == 0 && go_active == 0)); then
+  log "RUSTC_WRAPPER is not set in this job and GOCACHEPROG is not set either: cache key differences are listed in the summary, not warned"
+elif ((rust_active == 0)); then
   log "RUSTC_WRAPPER is not set in this job: sccache key differences are listed in the summary, not warned"
 fi
+
+rust_key_item() {
+  case $1 in
+    *"|checkout" | *"|HOME" | rust\|* | env\|CARGO_* | env\|RUSTFLAGS | env\|RUSTDOCFLAGS | env\|RUSTC* | \
+      env\|CC | env\|CXX | env\|CFLAGS | env\|CXXFLAGS | env\|LDFLAGS)
+      return 0 ;;
+    *) return 1 ;;
+  esac
+}
 
 keys=0 hidden=0
 key_rows="" other_rows=""
@@ -129,14 +147,12 @@ while IFS=$'\t' read -r class item sandbox ci; do
   [[ $seen != *$'\n'"$label"$'\n'* ]] || continue
   seen+="$label"$'\n'
   row="| $(md_cell "$label") | $(md_cell "$sandbox") | $(md_cell "$ci") |"$'\n'
-  if [[ $class == KEY && -z $sccache_on ]]; then
-    hidden=$((hidden + 1))
-    other_rows+=$row
-  elif [[ $class == KEY ]]; then
+  if [[ $class == KEY ]]; then
     keys=$((keys + 1))
     echo "::warning title=ci-cache cache key mismatch::$(command_data "$label: sandbox=${sandbox:0:200} ci=${ci:0:200}")"
     key_rows+=$row
   elif [[ $class == check ]]; then
+    if ((rust_active == 0)) && rust_key_item "$item"; then hidden=$((hidden + 1)); fi
     other_rows+=$row
   fi
 done <<<"$diff"

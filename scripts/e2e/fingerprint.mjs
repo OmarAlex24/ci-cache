@@ -31,8 +31,8 @@ mkdirSync(home);
 const base = { PATH: process.env.PATH, HOME: home, SCCACHE_SERVER_PORT: "4998", LANG: "C" };
 
 /** The sandbox: ci-cache-env.sh with RUSTFLAGS; returns its output and the loaded exports. */
-async function sandbox(rustflags) {
-  const env = { ...base, CI_CACHE_URL: worker.url, CI_CACHE_SANDBOX_KEY: key, RUSTFLAGS: rustflags };
+async function sandbox(rustflags, extraEnv = {}) {
+  const env = { ...base, CI_CACHE_URL: worker.url, CI_CACHE_SANDBOX_KEY: key, RUSTFLAGS: rustflags, ...extraEnv };
   const r = await run("bash", [ENV_SCRIPT, checkout], { env, cwd: checkout });
   const dump = await run("bash", ["-c", `set -a; source "${home}/.ci-cache.env"; env`], { env: { PATH: base.PATH } });
   const exports = Object.fromEntries(
@@ -47,7 +47,7 @@ async function sandbox(rustflags) {
 /** The setup action's compare step, with the environment the session step leaves behind. */
 // `rustflags: undefined` leaves RUSTFLAGS unset (spawn drops undefined values). CI uses sccache
 // (RUSTC_WRAPPER) unless `wrapper` is null, whatever the host has installed.
-async function ci({ name, rustflags, exports, tier = "rama", branch = BRANCH, kind = "ci", wrapper = "sccache" }) {
+async function ci({ name, rustflags, exports, tier = "rama", branch = BRANCH, kind = "ci", wrapper = "sccache", extraEnv = {} }) {
   const dir = join(work, name);
   mkdirSync(dir);
   for (const f of ["summary", "output"]) writeFileSync(join(dir, f), "");
@@ -65,6 +65,7 @@ async function ci({ name, rustflags, exports, tier = "rama", branch = BRANCH, ki
     GITHUB_STEP_SUMMARY: join(dir, "summary"),
     GITHUB_OUTPUT: join(dir, "output"),
     RUNNER_TEMP: dir,
+    ...extraEnv,
   };
   const r = await run("bash", [COMPARE], { env, cwd: checkout });
   const out = r.stdout + r.stderr;
@@ -184,6 +185,30 @@ try {
     "lists the sccache key differences under other differences",
   );
   check(r.output.includes("fingerprint-compare=match"), "the status is match (no warning raised)");
+
+  console.log("10. Go key differences are warnings only with GOCACHEPROG");
+  const sbGo = await sandbox("-D warnings", { GOFLAGS: "-mod=mod" });
+  check(sbGo.code === 0 && sbGo.out.includes("cache fingerprint uploaded"), "a sandbox with GOFLAGS uploads its fingerprint");
+  r = await ci({
+    name: "go-key",
+    rustflags: "-D warnings",
+    exports: { ...sbGo.exports, GOCACHEPROG: "/bin/true" },
+    wrapper: null,
+    extraEnv: { GOFLAGS: "-trimpath" },
+  });
+  check(
+    r.warnings.length === 1 && r.warnings[0] === "::warning title=ci-cache cache key mismatch::GOFLAGS: sandbox=-mod=mod ci=-trimpath",
+    `GOCACHEPROG makes GOFLAGS a KEY warning (got ${JSON.stringify(r.warnings)})`,
+  );
+  check(!r.warnings.some((line) => line.includes("checkout")), "-trimpath keeps checkout out of the Go KEY warnings");
+  r = await ci({
+    name: "go-inactive",
+    rustflags: "-D warnings",
+    exports: sbGo.exports,
+    wrapper: null,
+    extraEnv: { GOFLAGS: "-trimpath" },
+  });
+  check(r.warnings.length === 0 && r.output.includes("fingerprint-compare=match"), "without GOCACHEPROG the same GOFLAGS difference is not a warning");
 
   console.log("e2e fingerprint: OK");
 } catch (error) {

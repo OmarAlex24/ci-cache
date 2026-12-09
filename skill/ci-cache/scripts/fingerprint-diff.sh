@@ -8,7 +8,8 @@
 # job log from `gh run view <id> --log` (the block printed by the setup action is extracted;
 # FP_JOB=<job name> picks the job when the log has several).
 #
-# Classes:  KEY    breaks sccache keys (path, HOME, rustc, toolchain, RUSTFLAGS, CARGO_*...)
+# Classes:  KEY    breaks an active stack's keys (sccache: path, HOME, rustc, RUSTFLAGS, CARGO_*...;
+#                  GOCACHEPROG: Go version/target, CGO, GOFLAGS, paths when -trimpath is absent)
 #           check  may change another stack's cache (node, turbo, go, docker, os...)
 #           info   harmless (vCPU, RAM, kernel, SCCACHE_*/TURBO_* plumbing)
 # Lines whose name looks like a secret are never printed; sk_/rk_ values are redacted.
@@ -58,12 +59,71 @@ normalize() {
     }'
 }
 
+# FP_RUST_ACTIVE/FP_GO_ACTIVE=1|0 override stack detection (the setup action passes both).
+# Without them, CLI usage stays backwards compatible: Rust counts as active when neither
+# wrapper variable is set; Go counts only when GOCACHEPROG is set.
+rust_active() {
+  if [[ -v FP_RUST_ACTIVE ]]; then [[ $FP_RUST_ACTIVE == 1 ]]; return; fi
+  [[ -n ${RUSTC_WRAPPER:-} || -z ${GOCACHEPROG:-} ]]
+}
+
+go_active() {
+  if [[ -v FP_GO_ACTIVE ]]; then [[ $FP_GO_ACTIVE == 1 ]]; return; fi
+  [[ -n ${GOCACHEPROG:-} ]]
+}
+
+cgo_enabled() {
+  local value=${FP_CGO_ENABLED-${CGO_ENABLED-}}
+  if [[ -z $value ]] && command -v go >/dev/null 2>&1; then value=$(go env CGO_ENABLED 2>/dev/null); fi
+  [[ $value == 1 ]]
+}
+
+trimpath_missing() {
+  local flags
+  if [[ -v FP_GOFLAGS ]]; then flags=$FP_GOFLAGS; else flags=${GOFLAGS-}; fi
+  case " $flags " in *" -trimpath "*) return 1 ;; *) return 0 ;; esac
+}
+
+go_base_key() {
+  case $1 in
+    go\|go | go\|GOOS/GOARCH | go\|GOARCH_LEVEL | go\|CGO_ENABLED | env\|CGO_ENABLED | \
+      go\|GOEXPERIMENT | env\|GOEXPERIMENT | go\|GOFLAGS | env\|GOFLAGS)
+      return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+rust_key() {
+  case $1 in
+    *"|HOME" | rust\|* | env\|CARGO_* | env\|RUSTFLAGS | env\|RUSTDOCFLAGS | env\|RUSTC* | \
+      env\|CC | env\|CXX | env\|CFLAGS | env\|CXXFLAGS | env\|LDFLAGS)
+      return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 class() {
   local key=$1
+  if [[ $key == *"|checkout" ]]; then
+    if rust_active || { go_active && trimpath_missing; }; then echo KEY; else echo check; fi
+    return
+  fi
+  if rust_key "$key"; then
+    # CC also enters Go's keys when cgo is on. CXX and the C flag variables are Rust-only here.
+    if rust_active || { [[ $key == "env|CC" ]] && go_active && cgo_enabled; }; then echo KEY; else echo check; fi
+    return
+  fi
+  if go_base_key "$key"; then
+    if go_active; then echo KEY; else echo check; fi
+    return
+  fi
   case $key in
-    *"|checkout" | *"|HOME" | rust\|* | env\|CARGO_* | env\|RUSTFLAGS | env\|RUSTDOCFLAGS | env\|RUSTC* | \
-      env\|CC | env\|CXX | env\|CFLAGS | env\|CXXFLAGS | env\|LDFLAGS)
-      echo KEY ;;
+    go\|cc)
+      if go_active && cgo_enabled; then echo KEY; else echo check; fi ;;
+    env\|CGO_*)
+      if go_active && cgo_enabled; then echo KEY; else echo check; fi ;;
+    go\|GOMODCACHE | go\|GOROOT)
+      if go_active && trimpath_missing; then echo KEY; else echo check; fi ;;
     *"|vCPU / RAM" | *"|kernel" | env\|SCCACHE_* | env\|TURBO_* | *"|pnpm store" | *"|GOCACHE")
       echo info ;;
     *) echo check ;;
@@ -110,6 +170,6 @@ done < <(printf '%s\n' "$out" | sort -t$'\t' -k1,1 -k2,2)
 echo
 echo "$keys KEY, $checks check, $infos info difference(s)"
 if ((keys > 0)); then
-  echo "Each KEY line makes sccache miss: align the sandbox with CI (references/rust.md)."
+  echo "Each KEY line makes the active cache miss: align the sandbox with CI (references/rust.md or references/go.md)."
   exit 1
 fi

@@ -101,11 +101,27 @@ try {
   const sums = await run("bash", [SCRIPT, "--check-sums"]);
   check(sums.code === 0, "--check-sums: the embedded sums match this checkout");
 
+  console.log("5b. --go from a checkout builds ci-cache-go from source");
+  const goHome = join(work, "go-local");
+  mkdirSync(goHome);
+  const goInstall = await run("bash", [SCRIPT, "--dir", join(goHome, "cc"), "--go"], {
+    env: { PATH: process.env.PATH, HOME: goHome, GOTOOLCHAIN: process.env.GOTOOLCHAIN || "go1.24.2" },
+  });
+  check(goInstall.code === 0, `--go exits 0${goInstall.code ? `: ${goInstall.stderr.slice(-500)}` : ""}`);
+  check(existsSync(join(goHome, "cc", "install-gocache.sh")), "the ci-cache-go installer is installed");
+  check(existsSync(join(goHome, ".local", "bin", "ci-cache-go")), "ci-cache-go lands in ~/.local/bin from the checkout source");
+  const version = await run(join(goHome, ".local", "bin", "ci-cache-go"), ["--version"]);
+  check(version.code === 0 && version.stdout.startsWith("ci-cache-go "), "ci-cache-go --version runs");
+
   console.log("e2e install-sandbox: OK");
 } catch (error) {
   console.error(error instanceof Error ? error.message : error);
   process.exitCode = 1;
 } finally {
   server.close();
-  if (!process.env.KEEP) rmSync(work, { recursive: true, force: true });
+  if (!process.env.KEEP) {
+    // Go's toolchain/module cache is intentionally read-only.
+    await run("chmod", ["-R", "u+rwX", work]).catch(() => {});
+    rmSync(work, { recursive: true, force: true });
+  }
 }

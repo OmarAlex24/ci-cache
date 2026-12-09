@@ -74,6 +74,7 @@ body="{\"branch\":\"${branch//\"/\\\"}\"}"
 
 tmp=$(mktemp)
 fp=$(mktemp)
+gocache_prog="" goflags="" go_version="" go_major=0 go_minor=0
 new_env=""
 trap 'rm -f "$tmp" "$fp" ${new_env:+"$new_env"}' EXIT
 # The key goes through stdin (-H @-) so it doesn't show up in the process list.
@@ -154,7 +155,7 @@ if [ -n "$_cce_why" ]; then
   fi
   echo "ci-cache: could not renew the session (see above), so this shell has no ci-cache session:" >&2
   echo "ci-cache: builds won't use the remote cache. Fix it, then: bash $_cce_script $_cce_dir && . $_cce_file" >&2
-  unset TURBO_API TURBO_TOKEN TURBO_TEAM SCCACHE_WEBDAV_ENDPOINT SCCACHE_WEBDAV_TOKEN
+  unset TURBO_API TURBO_TOKEN TURBO_TEAM SCCACHE_WEBDAV_ENDPOINT SCCACHE_WEBDAV_TOKEN CI_CACHE_TOKEN CI_CACHE_GO_URL CI_CACHE_GO_TOKEN GOCACHEPROG
   if command -v sccache >/dev/null 2>&1; then sccache --stop-server >/dev/null 2>&1 || :; fi
   unset _cce_dir _cce_branch _cce_pinned _cce_exp _cce_script _cce_file _cce_url _cce_why _cce_now _cce_pin _cce_timeout _cce_ok
   return 1
@@ -165,16 +166,76 @@ RENEW
   echo "export TURBO_API='$url'"
   echo "export TURBO_TOKEN='$token'"
   echo "export TURBO_TEAM='${repo#*/}'"
+  echo "export CI_CACHE_URL='$url'"
+  echo "export CI_CACHE_TOKEN='$token'"
   echo "export SCCACHE_WEBDAV_ENDPOINT='$url/dav'"
   echo "export SCCACHE_WEBDAV_TOKEN='$token'"
   # R2 has no directories: without this sccache sends a PROPFIND before every PUT.
   echo "export SCCACHE_WEBDAV_DISABLE_CREATE_DIR=true"
   echo "export CARGO_INCREMENTAL=0"
   if command -v sccache >/dev/null 2>&1; then echo "export RUSTC_WRAPPER=sccache"; fi
+  gocache_prog=""
+  if command -v ci-cache-go >/dev/null 2>&1; then
+    gocache_prog=$(command -v ci-cache-go)
+  elif [[ -x $HOME/.local/bin/ci-cache-go ]]; then
+    gocache_prog=$HOME/.local/bin/ci-cache-go
+  fi
+  if [[ -n $gocache_prog ]]; then
+    echo "export GOCACHEPROG=$(sq "$gocache_prog")"
+    echo "export CI_CACHE_GO_URL='$url'"
+    echo "export CI_CACHE_GO_TOKEN='$token'"
+    goflags=${GOFLAGS:-}
+    case " $goflags " in
+      *" -trimpath "*) ;;
+      *) goflags="${goflags:+$goflags }-trimpath" ;;
+    esac
+    echo "export GOFLAGS=$(sq "$goflags")"
+  fi
 } >"$new_env"
 chmod 600 "$new_env"
 mv -f "$new_env" "$env_file"
 new_env=""
+
+# Go before 1.24 has no stable GOCACHEPROG protocol. Let Go's toolchain switcher pick the
+# toolchain required by go.mod unless the user already pinned one.
+if [[ -n $gocache_prog && -f $dir/go.mod && -z ${GOTOOLCHAIN:-} ]] && command -v go >/dev/null 2>&1; then
+  go_version=$(GOTOOLCHAIN=local go version 2>/dev/null | sed -n 's/^go version go\([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p')
+  if [[ $go_version =~ ^[0-9]+[[:space:]][0-9]+$ ]]; then
+    go_major=${go_version%% *}
+    go_minor=${go_version##* }
+    if ((go_major == 1 && go_minor < 24)); then
+      printf 'export GOTOOLCHAIN=auto\n' >>"$env_file"
+      echo "ci-cache: Go is older than 1.24; exported GOTOOLCHAIN=auto so go.mod can select a newer toolchain"
+    fi
+  fi
+fi
+
+# rustup uses <version>-<host> for an exact pin. When stable is exactly that version,
+# rename it and leave stable as a symlink so rustup does not download the same toolchain
+# twice. Strictly best-effort: read-only rustup installs are left alone.
+rustup_toolchain_parity() {
+  local manifest=$dir/rust-toolchain.toml pin toolchains stable name suffix target version
+  [[ -r $manifest ]] || return 0
+  pin=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*["'\'']\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)["'\''].*/\1/p' "$manifest" | head -n 1)
+  [[ $pin =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 0
+  toolchains=${RUSTUP_HOME:-$HOME/.rustup}/toolchains
+  [[ -d $toolchains && -w $toolchains ]] || return 0
+  for stable in "$toolchains"/stable-*; do
+    [[ -d $stable && -w $stable ]] || continue
+    name=${stable##*/}
+    suffix=${name#stable-}
+    [[ -n $suffix && $suffix != "$name" ]] || continue
+    target=$toolchains/$pin-$suffix
+    [[ -e $target ]] && continue
+    version=$("$stable/bin/rustc" --version 2>/dev/null) || continue
+    [[ $version == "rustc $pin "* || $version == "rustc $pin" ]] || continue
+    if mv "$stable" "$target" 2>/dev/null; then
+      ln -s "$pin-$suffix" "$stable" 2>/dev/null || true
+      echo "ci-cache: rustup stable toolchain reused as $pin-$suffix"
+    fi
+  done
+}
+rustup_toolchain_parity || true
 
 # The sccache server keeps the environment it started with: restart it so it picks up
 # the new token on the next build.
