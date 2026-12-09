@@ -359,6 +359,7 @@ type remoteClient struct {
 	smallPutSem chan struct{}
 	stats       *cacheStats
 	maxRemote   int64
+	initialRO   bool
 }
 
 func newHTTPClient(maxConns int) *http.Client {
@@ -388,6 +389,7 @@ func newRemoteClient(cfg config, stats *cacheStats) *remoteClient {
 		smallPutSem: make(chan struct{}, 16),
 		stats:       stats,
 		maxRemote:   cfg.maxRemote,
+		initialRO:   cfg.readOnly,
 	}
 	if cfg.readOnly {
 		r.readOnly.Store(true)
@@ -567,6 +569,13 @@ func firstError(errs ...error) error {
 }
 
 func rawUploadPayload(path string, size int64) uploadPayload {
+	if size == 0 {
+		return uploadPayload{
+			size:    0,
+			open:    func() (io.ReadCloser, error) { return http.NoBody, nil },
+			cleanup: func() {},
+		}
+	}
 	return uploadPayload{
 		size: size,
 		open: func() (io.ReadCloser, error) { return os.Open(path) },
@@ -966,7 +975,7 @@ func (s *cacheServer) finishPut(req cacheRequest, tmp string, size int64) {
 	s.stats.writes.Add(1)
 	s.stats.bytesWritten.Add(size)
 	_ = s.respond(cacheResponse{ID: req.ID, DiskPath: path})
-	if s.remote.configured() {
+	if s.remote.configured() && !s.remote.initialRO {
 		if size > s.remote.maxRemote {
 			s.stats.writeSkippedLarge.Add(1)
 		} else {

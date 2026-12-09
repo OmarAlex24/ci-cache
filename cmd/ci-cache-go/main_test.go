@@ -675,8 +675,8 @@ func TestReadOnlyEnvPreventsRemotePut(t *testing.T) {
 	if puts.Load() != 0 {
 		t.Fatal("read-only process wrote to the remote cache")
 	}
-	if stats := readStatsFile(t, statsDir); stats.RemoteWrites != 0 || stats.RemoteWritesDropped != 1 {
-		t.Fatalf("read-only upload was not reported as dropped: %+v", stats)
+	if stats := readStatsFile(t, statsDir); stats.RemoteWrites != 0 || stats.RemoteWritesDropped != 0 {
+		t.Fatalf("intentional read-only mode must not report dropped uploads: %+v", stats)
 	}
 }
 
@@ -1193,4 +1193,17 @@ func TestPrepareUploadPayloadUsesTemporaryFileForLargeCompressibleObjects(t *tes
 	if _, err := os.Stat(tmpName); !os.IsNotExist(err) {
 		t.Fatalf("compressed temporary file was not removed: %v", err)
 	}
+}
+
+func TestZeroByteUploadPayloadDoesNotOpenFileDescriptor(t *testing.T) {
+	payload := rawUploadPayload("/nonexistent/should-not-be-opened", 0)
+	reader, err := payload.open()
+	if err != nil {
+		t.Fatalf("zero-byte payload unexpectedly opened disk file: %v", err)
+	}
+	if reader != http.NoBody {
+		t.Fatalf("zero-byte payload reader = %T, want http.NoBody", reader)
+	}
+	_ = reader.Close()
+	payload.cleanup()
 }
