@@ -71,10 +71,11 @@ echo "buildx:       $(v docker buildx version)"
 
 echo "== variables that go into the keys"
 # Never secrets: drops every line whose name or value mentions a token, key, secret,
-# password, credential or auth; sk_/rk_ values and user:password@ in URLs are redacted below.
+# password, credential or auth, plus ci-cache endpoint URLs (kept secret on public repos);
+# sk_/rk_ values and user:password@ in URLs are redacted below.
 # ci-cache-env.sh uploads this output to the Worker (PUT /v1/fingerprint).
 env | grep -E '^(CARGO_|RUST|SCCACHE_|TURBO_|GO|CGO_|CC=|CXX=|CFLAGS|LDFLAGS|NODE_OPTIONS)' |
-  grep -viE 'token|key|secret|passw|credential|auth' | sort
+  grep -viE 'token|key|secret|passw|credential|auth|^(SCCACHE_WEBDAV_ENDPOINT|TURBO_API|CI_CACHE_URL|CI_CACHE_GO_URL)=' | sort
 }
 
 # Every line (RUSTFLAGS and GOFLAGS are printed above too) goes through the redaction.

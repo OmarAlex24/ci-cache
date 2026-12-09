@@ -67,6 +67,7 @@ breaker, and cache misses never return a protocol error to `go build`.
 ## Notes and limits
 
 - Go 1.24 or newer is required. Go 1.23's experimental protocol is not the target.
+- Because `-trimpath` is enabled by default, Go tests that resolve fixture files via `runtime.Caller(0)` receive a module-relative path instead of an absolute filesystem path. Resolve fixtures from the test working directory (`testdata/`, or walk up from `os.Getwd()` to `go.mod`) instead of disabling `-trimpath`.
 - Remote bodies are trusted only after their SHA-256 equals the advertised output id.
 - Objects larger than `CI_CACHE_GO_MAX_BYTES` (default 100 MiB) stay local.
 - `CI_CACHE_GO_CLOSE_TIMEOUT` (default `15s`) bounds the upload drain at process close.

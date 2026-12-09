@@ -51,7 +51,7 @@ normalize() {
       else { i = index($0, ":"); if (!i) next; label = substr($0, 1, i - 1); value = substr($0, i + 1) }
       if (label == "usuario") label = "user"
       sub(/^[ \t]+/, "", value); sub(/[ \t]+$/, "", value)
-      if (tolower(label) ~ /token|key|secret|passw/) next
+      if (tolower(label) ~ /token|key|secret|passw|credential|auth/ || label ~ /^(SCCACHE_WEBDAV_ENDPOINT|TURBO_API|CI_CACHE_URL|CI_CACHE_GO_URL)$/) next
       if (value ~ /^npm (error|ERR)/ || value == "(no instalado)") value = "(not installed)"
       if (value == "(sin rust-toolchain.toml)") value = "(no rust-toolchain.toml)"
       gsub(/(sk|rk)_[A-Za-z0-9_-]+/, "<redacted>", value)

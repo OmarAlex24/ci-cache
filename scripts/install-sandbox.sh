@@ -34,7 +34,7 @@ set -euo pipefail
 SUMS='
 8602d152aadab8fd0547dc38047f6a77cbc722536193ff39ab9a5a6f088f043a  scripts/ci-cache-env.sh
 03a06b99487c5735476e9bc0af8465e4a511c115d38b0984d8d2495ebb25dfb5  scripts/ci-cache-hook.sh
-e5b07d7873acfa838cfe9c2986b274642b6472da6971ace3bf534a3e87211738  scripts/cache-fingerprint.sh
+c331cf39d1fa1020f03385d8bb19ea6ff86efcd5fa75786409c4ab0d73e35f4f  scripts/cache-fingerprint.sh
 be637eacfaca83efff537b10772c4108cf2147cd1ccb60072d8e2167d99469c6  scripts/ci-cache-archive.mjs
 dbb6c66c46dcc13817023aac5ec07aff82de2318d38b8c442106c916c92319ec  cache/lib/action.mjs
 2e16757568110b66ee708dc12e5a8d2f8c094a32d353dbfb091aa06bcfa96c2b  cache/lib/client.mjs

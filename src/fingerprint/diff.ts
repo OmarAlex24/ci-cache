@@ -4,7 +4,7 @@
 
 import type { FingerprintDiffEntry } from "../stats/queries.ts";
 
-const SECRET_LABEL = /token|key|secret|passw|credential|auth/u;
+const SECRET_LABEL = /token|key|secret|passw|credential|auth|^(?:sccache_webdav_endpoint|turbo_api|ci_cache_url|ci_cache_go_url)$/u;
 const REDACT_KEY = /(?:sk|rk)_[A-Za-z0-9_-]+/gu;
 const URL_CREDENTIALS = /:\/\/[^/@\s]+@/gu;
 const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T[0-9:.]+Z ?/u;
