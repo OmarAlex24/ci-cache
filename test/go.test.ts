@@ -78,6 +78,41 @@ describe("Go cache endpoint", () => {
     expect(await denied.json()).toEqual({ code: "forbidden", message: "This token can only read main/" });
   });
 
+  it("stores gzip objects and serves them only to clients that accept gzip", async () => {
+    const id = freshId();
+    const body = new TextEncoder().encode("gzip-framed-object");
+    const res = await put(main, id, body, { "x-go-encoding": "GZIP" });
+    expect(res.status).toBe(201);
+    const stored = await env.CACHE.head(`main/${TEST_REPO_ID}/go/${id}`);
+    expect(stored?.customMetadata?.encoding).toBe("gzip");
+
+    expect((await call(main, "GET", id)).status).toBe(404);
+    expect((await call(main, "HEAD", id)).status).toBe(404);
+    const hit = await call(main, "GET", id, { headers: { "x-go-accept-encoding": " identity, GzIp " } });
+    expect(hit.status).toBe(200);
+    expect(hit.headers.get("x-go-encoding")).toBe("gzip");
+    expect(hit.headers.get("content-length")).toBe(String(body.byteLength));
+    expect(new Uint8Array(await hit.arrayBuffer())).toEqual(body);
+    const head = await call(main, "HEAD", id, { headers: { "x-go-accept-encoding": "gzip" } });
+    expect(head.status).toBe(200);
+    expect(head.headers.get("x-go-encoding")).toBe("gzip");
+  });
+
+  it("rejects unknown Go encodings and serves uncompressed objects with or without x-go-accept-encoding", async () => {
+    expect((await put(main, freshId(), "x", { "x-go-encoding": "brotli" })).status).toBe(400);
+    const id = freshId();
+    expect((await put(main, id, "plain", { "x-go-encoding": "" })).status).toBe(201);
+    const stored = await env.CACHE.head(`main/${TEST_REPO_ID}/go/${id}`);
+    expect(stored?.customMetadata?.encoding).toBeUndefined();
+    for (const headers of [{}, { "x-go-accept-encoding": "gzip" }]) {
+      const hit = await call(main, "GET", id, { headers });
+      expect(hit.status).toBe(200);
+      expect(hit.headers.get("x-go-encoding")).toBeNull();
+      expect(await hit.text()).toBe("plain");
+      expect((await call(main, "HEAD", id, { headers })).status).toBe(200);
+    }
+  });
+
   it("validates actionId, x-go-output-id and x-go-time-ns", async () => {
     for (const id of ["abc", "g".repeat(64), "a".repeat(65)]) {
       if (!id) continue;

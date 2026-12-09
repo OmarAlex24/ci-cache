@@ -8,7 +8,7 @@
 #   bash ~/.ci-cache/install-gocache.sh --from-source /path/to/ci-cache
 set -euo pipefail
 
-GOCACHE_VERSION=1.2.0
+GOCACHE_VERSION=1.3.0
 
 dest=${CI_CACHE_BIN_DIR:-$HOME/.local/bin}
 from_source=""

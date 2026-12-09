@@ -35,7 +35,7 @@ inputs:
   gocache-version:
     description: ci-cache-go version to install (without the leading v).
     required: false
-    default: "1.2.0"
+    default: "1.3.0"
   gocache-sha256:
     description: Optional SHA-256 override for the ci-cache-go release tarball.
     required: false

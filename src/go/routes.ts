@@ -13,6 +13,7 @@ const TIME_NS = /^[0-9]{1,20}$/u;
 const META_WRITER = "writer-kind";
 const META_OUTPUT_ID = "output-id";
 const META_TIME_NS = "time-ns";
+const META_ENCODING = "encoding";
 
 function readActionId(c: Context<AppEnv>): string {
   const actionId = c.req.param("actionId");
@@ -33,6 +34,19 @@ function readTimeNs(c: Context<AppEnv>): string {
   return timeNs;
 }
 
+function readEncoding(c: Context<AppEnv>): string | undefined {
+  const encoding = c.req.header("x-go-encoding");
+  if (encoding === undefined || encoding.trim() === "") return undefined;
+  const normalized = encoding.trim().toLowerCase();
+  if (normalized !== "gzip") throw badRequest("x-go-encoding must be gzip");
+  return normalized;
+}
+
+function acceptsEncoding(header: string | undefined, encoding: string): boolean {
+  if (header === undefined) return false;
+  return header.split(",").some((accepted) => accepted.trim().toLowerCase() === encoding);
+}
+
 function objectHeaders(object: R2Object): Record<string, string> {
   const headers: Record<string, string> = {
     "content-type": "application/octet-stream",
@@ -41,6 +55,7 @@ function objectHeaders(object: R2Object): Record<string, string> {
   const meta = object.customMetadata ?? {};
   if (meta[META_OUTPUT_ID] !== undefined) headers["x-go-output-id"] = meta[META_OUTPUT_ID];
   if (meta[META_TIME_NS] !== undefined) headers["x-go-time-ns"] = meta[META_TIME_NS];
+  if (meta[META_ENCODING] !== undefined) headers["x-go-encoding"] = meta[META_ENCODING];
   return headers;
 }
 
@@ -59,6 +74,11 @@ export function goRoutes() {
     if (c.req.method === "HEAD") {
       const head = await headWithFallback(c.env.CACHE, layout, actionId, timer(c));
       if (!head) return c.body(null, 404);
+      const meta = head.object.customMetadata ?? {};
+      const encoding = meta[META_ENCODING];
+      if (encoding !== undefined && !acceptsEncoding(c.req.header("x-go-accept-encoding"), encoding)) {
+        return c.body(null, 404);
+      }
       return c.body(null, 200, objectHeaders(head.object));
     }
 
@@ -69,6 +89,12 @@ export function goRoutes() {
       throw notFound();
     }
     const meta = hit.object.customMetadata ?? {};
+    const encoding = meta[META_ENCODING];
+    if (encoding !== undefined && !acceptsEncoding(c.req.header("x-go-accept-encoding"), encoding)) {
+      await hit.object.body?.cancel?.();
+      recordCacheEvent(c, { protocol: "go", result: "miss", writerKind: "", bytes: 0, durationMs: 0 });
+      throw notFound();
+    }
     recordCacheEvent(c, {
       protocol: "go",
       result: readResult(session, hit.source),
@@ -83,6 +109,7 @@ export function goRoutes() {
     const actionId = readActionId(c);
     const outputId = readOutputId(c);
     const timeNs = readTimeNs(c);
+    const encoding = readEncoding(c);
     const session = c.get("session");
     const prefix = writablePrefix(await layoutOf(c));
     const kind = session.kind;
@@ -91,6 +118,7 @@ export function goRoutes() {
         [META_WRITER]: kind,
         [META_OUTPUT_ID]: outputId,
         [META_TIME_NS]: timeNs,
+        ...(encoding === undefined ? {} : { [META_ENCODING]: encoding }),
       }),
     );
     recordCacheEvent(c, { protocol: "go", result: "write", writerKind: kind, bytes: object.size, durationMs: 0 });

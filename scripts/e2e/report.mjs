@@ -133,6 +133,37 @@ try {
   r = await report(dir, { path: await pathWithoutJq(dir) });
   check(r.summary.includes(estimate), "the same estimate without jq");
 
+  console.log("2c. ci-cache-go v1.3 wire and dropped-upload stats");
+  dir = job("go-wire", { session: { tier: "rama", branch: "feature/go-wire" } });
+  const goWireStats = join(dir, "temp/ci-cache/go-stats");
+  mkdirSync(goWireStats, { recursive: true });
+  writeFileSync(
+    join(goWireStats, "1.json"),
+    JSON.stringify({
+      local_hits: 0,
+      remote_hits: 1,
+      misses: 0,
+      writes: 2,
+      write_skipped_large: 0,
+      bytes_read: 1048576,
+      bytes_written: 2097152,
+      remote_errors: 0,
+      remote_read_ms: 0,
+      remote_writes: 1,
+      remote_writes_dropped: 1,
+      bytes_read_wire: 262144,
+      bytes_written_wire: 524288,
+    }),
+  );
+  r = await report(dir);
+  check(
+    r.code === 0 &&
+      r.summary.includes(
+        "| Go | 1 of 1 lookups hit (100.0 %): 0 local, 1 remote, 0 misses; 1.0 MiB read (256.0 KiB on wire), 2.0 MiB written in 2 writes (512.0 KiB on wire); 1 remote writes, 1 remote writes dropped |",
+      ),
+    "go: wire bytes, remote writes and dropped uploads are reported",
+  );
+
   console.log("3. nothing to report");
   dir = job("empty");
   r = await report(dir, { path: "/usr/bin:/bin" });
