@@ -57,11 +57,11 @@ export function statsSql(dataset: string, repoId: number, range: Range): string 
 /** Per branch (branch tier, `rama`): writes and reads by kind, result and who wrote what was read. */
 export function branchesSql(dataset: string, repoId: number, range: Range): string {
   return [
-    `SELECT ${COLUMNS.branch} AS branch, ${COLUMNS.kind} AS kind, ${COLUMNS.result} AS result, ${COLUMNS.writerKind} AS writer_kind,`,
+    `SELECT ${COLUMNS.branch} AS branch, ${COLUMNS.kind} AS kind, ${COLUMNS.protocol} AS protocol, ${COLUMNS.result} AS result, ${COLUMNS.writerKind} AS writer_kind,`,
     `  SUM(_sample_interval) AS requests`,
     `FROM ${dataset}`,
     `WHERE ${where(repoId, range)} AND ${COLUMNS.tier} = 'rama'`,
-    `GROUP BY branch, kind, result, writer_kind`,
+    `GROUP BY branch, kind, protocol, result, writer_kind`,
     `ORDER BY branch`,
     `LIMIT 10000`,
     `FORMAT JSON`,
@@ -84,7 +84,7 @@ export interface Counters {
   hitRate: number | null;
 }
 
-const PROTOCOLS = ["turbo", "sccache", "go", "archive"] as const;
+export const PROTOCOLS = ["turbo", "sccache", "go", "archive"] as const;
 
 export function emptyCounters(): Counters {
   return { requests: 0, hits: 0, hitsFromMain: 0, misses: 0, writes: 0, bytesRead: 0, bytesWritten: 0, timeSavedMs: 0, hitRate: null };
@@ -142,18 +142,47 @@ export function shapeStats(rows: Record<string, unknown>[]) {
   return { totals, byTier, byKind, byProtocol };
 }
 
-export interface BranchStats {
-  branch: string;
-  /** Objects the sandbox wrote on the branch. */
+export interface BranchProtocolStats {
+  /** Objects the sandbox wrote on the branch with this protocol. */
   sandboxWrites: number;
   /** CI reads on the branch (hits + misses). */
   ciReads: number;
   /** CI hits (from the branch or from main/). */
   ciHits: number;
-  /** CI hits on objects the sandbox wrote: the reuse we are after. */
+  /** CI hits on objects the sandbox wrote with this protocol. */
   ciHitsOnSandboxObjects: number;
-  /** The sandbox wrote ≥ N and CI reused none: something differs between them (path, toolchain, flags). */
+  /** This protocol wrote ≥ N and CI reused none of it. */
   reuseAlert: boolean;
+}
+
+export interface FingerprintDiffEntry {
+  class: "KEY" | "check" | "info";
+  item: string;
+  sandbox: string;
+  ci: string;
+}
+
+export interface BranchStats extends BranchProtocolStats {
+  branch: string;
+  /** Per protocol: one archive hit can never hide missed Rust or Go objects. */
+  byProtocol: Record<string, BranchProtocolStats>;
+  /** Present on the first alert branches when the caller passes includeDiff=true. */
+  fingerprintDiff?: FingerprintDiffEntry[] | null;
+}
+
+const emptyBranchProtocolStats = (): BranchProtocolStats => ({
+  sandboxWrites: 0,
+  ciReads: 0,
+  ciHits: 0,
+  ciHitsOnSandboxObjects: 0,
+  reuseAlert: false,
+});
+
+function addBranchResult(stats: BranchProtocolStats, row: Record<string, unknown>, requests: number, result: string, isHit: boolean): void {
+  if (row.kind === "sandbox" && result === "write") stats.sandboxWrites += requests;
+  if (row.kind === "ci" && (isHit || result === "miss")) stats.ciReads += requests;
+  if (row.kind === "ci" && isHit) stats.ciHits += requests;
+  if (row.kind === "ci" && isHit && row.writer_kind === "sandbox") stats.ciHitsOnSandboxObjects += requests;
 }
 
 export function shapeBranches(rows: Record<string, unknown>[], minWrites: number): BranchStats[] {
@@ -163,20 +192,28 @@ export function shapeBranches(rows: Record<string, unknown>[], minWrites: number
     if (branch === "") continue;
     let stats = branches.get(branch);
     if (!stats) {
-      stats = { branch, sandboxWrites: 0, ciReads: 0, ciHits: 0, ciHitsOnSandboxObjects: 0, reuseAlert: false };
+      stats = {
+        branch,
+        ...emptyBranchProtocolStats(),
+        byProtocol: Object.fromEntries(PROTOCOLS.map((protocol) => [protocol, emptyBranchProtocolStats()])),
+      };
       branches.set(branch, stats);
     }
     const requests = num(row.requests);
     const result = String(row.result);
     const isHit = result === "hit" || result === "hit-main";
-    if (row.kind === "sandbox" && result === "write") stats.sandboxWrites += requests;
-    if (row.kind === "ci" && (isHit || result === "miss")) stats.ciReads += requests;
-    if (row.kind === "ci" && isHit) stats.ciHits += requests;
-    if (row.kind === "ci" && isHit && row.writer_kind === "sandbox") stats.ciHitsOnSandboxObjects += requests;
+    addBranchResult(stats, row, requests, result, isHit);
+    const protocol = String(row.protocol ?? "");
+    const perProtocol = stats.byProtocol[protocol];
+    if (perProtocol) addBranchResult(perProtocol, row, requests, result, isHit);
   }
   const list = [...branches.values()];
   for (const stats of list) {
-    stats.reuseAlert = stats.sandboxWrites >= minWrites && stats.ciHitsOnSandboxObjects === 0;
+    for (const protocol of Object.values(stats.byProtocol)) {
+      protocol.reuseAlert = protocol.sandboxWrites >= minWrites && protocol.ciHitsOnSandboxObjects === 0;
+    }
+    // The alert is per protocol: one reused archive must not hide hundreds of missed compiles.
+    stats.reuseAlert = Object.values(stats.byProtocol).some((protocol) => protocol.reuseAlert);
   }
   return list.sort((a, b) => b.sandboxWrites - a.sandboxWrites || a.branch.localeCompare(b.branch));
 }

@@ -17,6 +17,10 @@ export interface Config {
   archiveSingleMaxBytes: number;
   metricsDataset: string;
   reuseAlertMinWrites: number;
+  /** Archive generations kept per key family on main/ (0 disables pruning there). */
+  archiveKeepGenerationsMain: number;
+  /** Archive generations kept per key family on branch tiers (0 disables pruning there). */
+  archiveKeepGenerationsBranch: number;
 }
 
 const DEFAULT_MAIN_WRITE_EVENTS = "push";
@@ -28,6 +32,8 @@ const DEFAULT_ARCHIVE_PART_BYTES = 32 * 1024 * 1024;
 const DEFAULT_ARCHIVE_SINGLE_MAX_BYTES = 32 * 1024 * 1024;
 const DEFAULT_METRICS_DATASET = "ci_cache";
 const DEFAULT_REUSE_ALERT_MIN_WRITES = 20;
+const DEFAULT_ARCHIVE_KEEP_GENERATIONS_MAIN = 3;
+const DEFAULT_ARCHIVE_KEEP_GENERATIONS_BRANCH = 2;
 const DATASET = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/u;
 export const MIN_SESSION_SECRET_LENGTH = 32;
 
@@ -45,6 +51,13 @@ function positiveInt(value: string | undefined, fallback: number): number {
   if (value === undefined || value.trim() === "") return fallback;
   const parsed = Number(value);
   if (!Number.isSafeInteger(parsed) || parsed <= 0) throw misconfigured();
+  return parsed;
+}
+
+function nonNegativeInt(value: string | undefined, fallback: number): number {
+  if (value === undefined || value.trim() === "") return fallback;
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) throw misconfigured();
   return parsed;
 }
 
@@ -71,6 +84,8 @@ export function readConfig(env: Env): Config {
     archiveSingleMaxBytes: positiveInt(env.ARCHIVE_SINGLE_MAX_BYTES, DEFAULT_ARCHIVE_SINGLE_MAX_BYTES),
     metricsDataset: dataset(env.METRICS_DATASET),
     reuseAlertMinWrites: positiveInt(env.REUSE_ALERT_MIN_WRITES, DEFAULT_REUSE_ALERT_MIN_WRITES),
+    archiveKeepGenerationsMain: nonNegativeInt(env.ARCHIVE_KEEP_GENERATIONS_MAIN, DEFAULT_ARCHIVE_KEEP_GENERATIONS_MAIN),
+    archiveKeepGenerationsBranch: nonNegativeInt(env.ARCHIVE_KEEP_GENERATIONS_BRANCH, DEFAULT_ARCHIVE_KEEP_GENERATIONS_BRANCH),
   };
 }
 

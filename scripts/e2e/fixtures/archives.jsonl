@@ -1,0 +1,4 @@
+{"action":"restore","key":"deps-linux-abc","matchedKey":"deps-linux-abc","exactMatch":true,"tier":"branch","bytes":10485760,"durationMs":1200,"status":"restored"}
+{"action":"restore","key":"deps-linux-def","matchedKey":"deps-linux-abc","exactMatch":false,"tier":"main","bytes":5242880,"durationMs":800,"status":"restored"}
+{"action":"restore","key":"deps-linux-ghi","matchedKey":null,"exactMatch":false,"tier":"","bytes":0,"durationMs":20,"status":"miss"}
+{"action":"save","key":"deps-linux-abc","matchedKey":null,"exactMatch":false,"tier":"branch","bytes":2097152,"durationMs":700,"status":"saved"}

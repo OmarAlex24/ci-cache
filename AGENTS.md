@@ -1,8 +1,9 @@
 # AGENTS.md
 
 ci-cache is a Cloudflare Worker (Hono) on R2 that serves a Turbo remote cache
-(`/v8/artifacts`) and an sccache WebDAV backend (`/dav/`) per repository. A `main/` tier is
-written only by CI on main, and per-branch tiers are written by agents' sandboxes (`sk_` keys, any provider)
+(`/v8/artifacts`), an sccache WebDAV backend (`/dav/`), the Go build cache (`/v1/go/` for
+`GOCACHEPROG`) and portable archives (`/v1/archive/` for `cache/action.yml`) per repository.
+A `main/` tier is written only by CI on main, and per-branch tiers are written by agents' sandboxes (`sk_` keys, any provider)
 and by PR CI (GitHub OIDC). Metrics are a read-only JSON API (`/v1/stats*`, `rk_` keys,
 [`openapi.yaml`](openapi.yaml)). The details are in [`README.md`](README.md).
 
@@ -42,7 +43,7 @@ and by PR CI (GitHub OIDC). Metrics are a read-only JSON API (`/v1/stats*`, `rk_
    shells, otherwise they source `~/.ci-cache.env` manually. If the sandbox clones elsewhere
    than `/home/user/<repo>`, set the action's `workdir-path` to that path.
 4. Verify: the setup log says `ci-cache: session rama` on a PR, the job summary has the
-   ci-cache table, and the second run on the same branch shows sccache/Turbo hits.
+   ci-cache table, and the second run on the same branch shows hits in every enabled protocol.
 
 **No hits?** In this order:
 - `ci-cache cache key mismatch` warnings and the "sandbox vs CI fingerprint" table in the job
@@ -51,8 +52,10 @@ and by PR CI (GitHub OIDC). Metrics are a read-only JSON API (`/v1/stats*`, `rk_
 - The report table: the sccache hit rate, Turbo tasks from cache, and the fingerprint row
   (`no sandbox fingerprint for this branch` means the sandbox didn't run `ci-cache-env.sh` on
   that branch, or `cache-fingerprint.sh` isn't next to it).
-- `GET /v1/stats/branches?repo=<repoId>` with an `rk_` key: `reuseAlert: true` means the
-  sandbox wrote and CI reused none of it.
+- `GET /v1/stats/branches?repo=<repoId>&includeDiff=true` with an `rk_` key: `reuseAlert: true`
+  means a protocol wrote and CI reused none of it; the redacted fingerprint diff says why.
+- `GET /v1/stats/storage` reports exact R2 bytes/objects from the six-hour cron, or the AE
+  estimate before its first snapshot.
 - The tier: `main-ro` (schedule, dispatch) never writes; fork PRs get no OIDC token.
 
 ## Layout
@@ -61,14 +64,16 @@ and by PR CI (GitHub OIDC). Metrics are a read-only JSON API (`/v1/stats*`, `rk_
 | --- | --- |
 | `src/app.ts` | Hono app: mounts every route module, error handler |
 | `src/session/` | `POST /v1/session`: OIDC verification, `sk_` keys, the tier policy (`policy.ts`), HMAC session tokens, `requireSession` |
-| `src/turbo/`, `src/dav/` | the two cache protocols |
+| `src/turbo/`, `src/dav/`, `src/go/`, `src/archive/` | the four cache protocols |
 | `src/ratelimit.ts` | per-IP rate limit on requests without a valid credential (`BAD_CREDENTIAL_LIMITER`); valid credentials never reach it |
 | `src/storage/tiers.ts` | tier → R2 read/write prefixes (`main/…`, `ramas/…`), including where fingerprints live |
 | `src/fingerprint/` | `PUT`/`GET /v1/fingerprint`: sandbox and CI cache fingerprints, compared by the action |
 | `src/metrics/record.ts` | one Analytics Engine data point per cache request |
-| `src/stats/` | `/v1/stats`, `/v1/stats/branches`, `/v1/stats/repos` (AE SQL API) |
+| `src/stats/` | `/v1/stats`, `/v1/stats/branches` (`includeDiff`), `/v1/stats/repos`, `/v1/stats/storage` (AE SQL API plus the R2 snapshot) |
+| `src/storage/maintenance.ts` | six-hour cron: cursor-resumable R2 inventory, exact storage snapshot in `main/0/`, archive generation pruning |
 | `setup/` | the composite GitHub Action (`action.yml` + `setup.sh` + `fingerprint-compare.sh`) |
-| `report/` | the report action (`action.yml` + `report.sh`): a job summary table at the end of the job |
+| `report/` | the report action (`action.yml` + `report.sh`): a job summary table at the end of the job, including Go and archive rows |
+| `cache/` | the portable archive restore/save action (`action.yml` + `lib/`) |
 | `prune/` | the GitHub Actions cache cleanup action (`action.yml` + `prune.sh`) |
 | `scripts/` | `bootstrap.sh` (deploy your own instance), `ci-cache-env.sh` (sandbox side), `ci-cache-hook.sh` (silent `BASH_ENV` loader for agent shells), `install-sandbox.sh` (installs them, SHA-256 checked; `--check-sums` after changing a file it installs), `cache-fingerprint.sh`, `fingerprint-diff.sh` and `job-durations.sh` (the skill keeps identical copies), `new-key.mjs`, `mint-session.mjs`, `e2e/` |
 | `test/` | vitest in the Workers runtime (`@cloudflare/vitest-pool-workers`) |
@@ -107,9 +112,13 @@ production. `pnpm e2e:bootstrap` tests the bootstrap with a fake `wrangler`.
   `SESSION_SECRET`. Not in Worker errors, scripts, tests' output, PRs or commits. Errors are
   generic JSON. Cache fingerprints are uploaded, so `cache-fingerprint.sh` must keep
   filtering secrets out.
+- **Storage internals stay under `main/0/`**. The cron scan state and snapshot are not
+  repository objects, but they must remain under `main/` so lifecycle coverage stays
+  complete. Never move cache objects outside `main/<repoId>/` or
+  `ramas/<repoId>/<branchKey>/`.
 - **New endpoints require a session** and only touch the session's own tier and branch
-  (`src/storage/tiers.ts`), never a prefix outside `main/` and `ramas/`: the two lifecycle
-  rules must keep covering everything. `/v1/fingerprint` is the model.
+  (`src/storage/tiers.ts`), never a prefix outside `main/` and `ramas/`: the content lifecycle
+  rules must keep covering everything (`abort-mpu-1d` only aborts incomplete uploads). `/v1/fingerprint` is the model.
 - **Bad credentials are rate limited, valid ones never** (`src/ratelimit.ts`): the limiter
   is only consulted after a credential was rejected. Keep it that way: CI runners share IPs.
 - **Fail loudly, degrade at the caller.** `setup.sh` and `ci-cache-env.sh` exit non-zero
@@ -179,6 +188,8 @@ action's `workdir-path`. Provider recipes follow the template in
   `main-ro`);
 - with Rust: `RUSTC_WRAPPER=sccache`, `SCCACHE_WEBDAV_ENDPOINT`, `SCCACHE_WEBDAV_TOKEN`,
   `SCCACHE_WEBDAV_DISABLE_CREATE_DIR=true`, `CARGO_INCREMENTAL=0`;
+- with Go: `GOCACHEPROG`, `CI_CACHE_GO_URL`, `CI_CACHE_GO_TOKEN`, `CI_CACHE_GO_STATS_DIR`
+  (and `CI_CACHE_GO_READONLY=1` on `main-ro`);
 - `TURBO_RUN_SUMMARY=true` (for the report action; not if the job sets it);
 - action outputs: `tier`, `branch`, `expires-at`, `workdir`, `fingerprint-compare`.
 
@@ -188,7 +199,8 @@ action's `workdir-path`. Provider recipes follow the template in
 - `sccache --show-stats`: Rust hit rate above ~95 % on a warm PR;
 - turbo prints `cache hit, replaying logs` per task;
 - `GET /v1/stats/branches?repo=<repoId>` with an `rk_` key: `ciHitsOnSandboxObjects` close
-  to `sandboxWrites` and `reuseAlert: false` after a sandbox build on the PR's branch;
+  to `sandboxWrites` and `reuseAlert: false` after a sandbox build on the PR's branch
+  (`includeDiff=true` explains remaining alert branches);
 - on a branch, the action compares CI's cache fingerprint with the one the sandbox uploaded:
   every `ci-cache cache key mismatch` warning (and row in the job summary) is a reason to
   miss. By hand: `bash scripts/cache-fingerprint.sh > sandbox.txt` in the sandbox,

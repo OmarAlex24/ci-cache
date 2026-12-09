@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Reads ci-cache metrics for one repo: /v1/stats (hit rates per tier, kind, protocol) and
-# /v1/stats/branches (how much of what a sandbox wrote the branch's CI reused).
+# Reads ci-cache metrics for one repo: /v1/stats (hit rates per tier, kind, protocol),
+# /v1/stats/branches (how much of what a sandbox wrote the branch's CI reused), and,
+# with --storage, /v1/stats/storage (exact R2 bytes and objects).
 #
-#   cache-stats.sh <owner/repo | repoId> [--range 1h|24h|7d|30d|90d] [--branch <name>] [--json]
+#   cache-stats.sh <owner/repo | repoId> [--range 1h|24h|7d|30d|90d] [--branch <name>] [--storage] [--json]
 #
 # Env:
 #   CI_CACHE_URL        your Worker's URL (else read from $CI_CACHE_KEYS_DIR/url), e.g. https://ci-cache.<your-subdomain>.workers.dev
@@ -13,13 +14,14 @@
 set -euo pipefail
 set +x
 
-usage() { sed -n '2,13s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+usage() { sed -n '2,14s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 
-target="" range=7d branch="" json=false
+target="" range=7d branch="" json=false storage=false
 while [[ $# -gt 0 ]]; do
   case $1 in
     --range) range=${2:-}; shift 2 ;;
     --branch) branch=${2:-}; shift 2 ;;
+    --storage) storage=true; shift ;;
     --json) json=true; shift ;;
     -h | --help) usage ;;
     -*) usage ;;
@@ -54,22 +56,28 @@ echo "ci-cache stats: $url, repo $target (id $repo_id), range $range" >&2
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-get() {
-  local path=$1 out=$2 status
+get() { # <path> <query> <output>
+  local path=$1 query=$2 out=$3 status
   status=$(printf 'Authorization: Bearer %s\n' "$key" |
-    curl -sS --retry 2 -H @- -o "$out" -w '%{http_code}' "$url$path?repo=$repo_id&range=$range") ||
+    curl -sS --retry 2 -H @- -o "$out" -w '%{http_code}' "$url$path?$query") ||
     { echo "could not reach $url" >&2; exit 1; }
   if [[ $status != 200 ]]; then
     echo "GET $path answered $status: $(jq -r '.message // empty' "$out" 2>/dev/null)" >&2
     exit 1
   fi
 }
-get /v1/stats "$tmp/stats.json"
-get /v1/stats/branches "$tmp/branches.json"
+get /v1/stats "repo=$repo_id&range=$range" "$tmp/stats.json"
+get /v1/stats/branches "repo=$repo_id&range=$range&includeDiff=true" "$tmp/branches.json"
+if [[ $storage == true ]]; then get /v1/stats/storage "" "$tmp/storage.json"; fi
 unset key
 
 if [[ $json == true ]]; then
-  jq -n --slurpfile s "$tmp/stats.json" --slurpfile b "$tmp/branches.json" '{stats: $s[0], branches: $b[0]}'
+  if [[ $storage == true ]]; then
+    jq -n --slurpfile s "$tmp/stats.json" --slurpfile b "$tmp/branches.json" --slurpfile t "$tmp/storage.json" \
+      '{stats: $s[0], branches: $b[0], storage: $t[0]}'
+  else
+    jq -n --slurpfile s "$tmp/stats.json" --slurpfile b "$tmp/branches.json" '{stats: $s[0], branches: $b[0]}'
+  fi
   exit 0
 fi
 
@@ -90,10 +98,25 @@ render_branches() {
   jq -r --arg branch "$branch" '
     # reuseAlert is also true on a branch CI never read (a sandbox-only branch): say so.
     def ratio: if .sandboxWrites == 0 then "-" elif .ciReads == 0 then "no-ci" else "\(.ciHitsOnSandboxObjects / .sandboxWrites * 1000 | round / 10) %" end;
-    "branch\tsandbox-writes\tci-reads\tci-hits\tci-hits-on-sandbox-objects\treuse\treuseAlert",
-    (.branches[] | select($branch == "" or .branch == $branch)
-      | "\(.branch)\t\(.sandboxWrites)\t\(.ciReads)\t\(.ciHits)\t\(.ciHitsOnSandboxObjects)\t\(ratio)\t\(.reuseAlert)")
+    def alerts: [.byProtocol | to_entries[] | select(.value.reuseAlert) | .key] | join(",");
+    def row: "\(.branch)\t\(.sandboxWrites)\t\(.ciReads)\t\(.ciHits)\t\(.ciHitsOnSandboxObjects)\t\(ratio)\t\(.reuseAlert)\t\(alerts)";
+    def keys: (.fingerprintDiff // [])[]? | select(.class == "KEY") | "  KEY \(.item): sandbox=\(.sandbox) ci=\(.ci)";
+    "branch\tsandbox-writes\tci-reads\tci-hits\tci-hits-on-sandbox-objects\treuse\treuseAlert\tprotocol-alerts",
+    (.branches[] | select($branch == "" or .branch == $branch) | row, keys)
   ' "$tmp/branches.json"
+}
+
+render_storage() {
+  jq -r --argjson repo "$repo_id" '
+    def mb: "\(. / 1048576 * 10 | round / 10) MB";
+    def row($r): [
+      ($r.repo // ($r.repoId | tostring)), ($r.totalBytes | mb), ($r.totalObjects | tostring),
+      ($r.main.bytes | mb), ($r.rama.bytes | mb), ($r.activeBranches | tostring),
+      ($r.byProtocol.turbo.bytes | mb), ($r.byProtocol.sccache.bytes | mb), ($r.byProtocol.go.bytes | mb), ($r.byProtocol.archive.bytes | mb)
+    ] | join("\t");
+    "repo\ttotal\tobjects\tmain\tbranches\tactive-branches\tturbo\tsccache\tgo\tarchive",
+    (.repos[] | select(.repoId == $repo) | row(.)), empty
+  ' "$tmp/storage.json" 2>/dev/null || true
 }
 
 table() { if command -v column >/dev/null; then column -t -s $'\t'; else cat; fi; }
@@ -103,4 +126,9 @@ echo
 render_branches | table
 echo
 echo "reuse = ci-hits-on-sandbox-objects / sandbox-writes (no-ci: CI never read that branch)."
-echo "reuseAlert fires at >= $(jq .reuseAlertMinWrites "$tmp/branches.json") sandbox writes with 0 reused, also when CI never ran there."
+echo "reuseAlert fires per protocol at >= $(jq .reuseAlertMinWrites "$tmp/branches.json") sandbox writes with 0 reused; KEY lines above enter that stack's cache keys."
+if [[ $storage == true ]]; then
+  echo
+  echo "storage ($(jq -r .source "$tmp/storage.json"), generated $(jq -r .generatedAt "$tmp/storage.json")):"
+  render_storage | table
+fi

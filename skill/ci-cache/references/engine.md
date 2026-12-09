@@ -29,11 +29,16 @@ logs).
 | `POST /v8/artifacts` | session | batch lookup (up to 1000 hashes) |
 | `POST /v8/artifacts/events` | session | Turbo events (validated, then dropped) |
 | `GET`/`PUT`/`PROPFIND /dav/…` | session | WebDAV for sccache (PROPFIND only with `Depth: 0`) |
+| `GET`/`HEAD`/`PUT /v1/go/{actionId}` | session | Go build cache objects for `ci-cache-go`/`GOCACHEPROG` |
+| `POST /v1/archive/resolve` | session | exact/prefix archive key resolution |
+| `POST /v1/archive/uploads`, `PUT /v1/archive/uploads/parts/{n}`, `POST /v1/archive/uploads/complete` | session | archive upload session, streamed parts and completion |
+| `GET /v1/archive/blobs/{source}/{blobId}` | session | archive bytes, optionally one byte range |
 | `PUT /v1/fingerprint` | session | stores the session's cache fingerprint (text, ≤ 64 KB) under its own tier; `main-ro` gets 403 |
 | `GET /v1/fingerprint` | session | the counterpart: branch CI → its branch's sandbox fingerprint; sandbox → its branch's CI fingerprint, else main's; 404 if none |
 | `GET /v1/stats?repo=<id>&range=<r>` | `rk_…` | hits, misses, bytes and time saved, totals plus `byTier`, `byKind`, `byProtocol` |
-| `GET /v1/stats/branches?repo=<id>&range=<r>` | `rk_…` | per branch: `sandboxWrites`, `ciReads`, `ciHits`, `ciHitsOnSandboxObjects`, `reuseAlert` |
+| `GET /v1/stats/branches?repo=<id>&range=<r>&includeDiff=true` | `rk_…` | per branch and protocol: reuse counters, `reuseAlert`, optional redacted fingerprint diffs |
 | `GET /v1/stats/repos?range=<r>` | `rk_…` | the repos with traffic in the range: `repoId`, `repo`, `lastSeenAt`, `totals`, `reuseAlerts` |
+| `GET /v1/stats/storage` | `rk_…` | exact R2 bytes/objects by repo, tier and protocol from the 6 h cron; AE estimate before the first snapshot |
 
 - `repo` is the **numeric** GitHub repository id:
   `gh api repos/O/R --jq .id`.
@@ -49,8 +54,8 @@ logs).
 
 ## Tiers and identities
 
-The R2 layout is `main/<repoId>/{turbo,sccache}/…` and
-`ramas/<repoId>/<branchKey>/{turbo,sccache}/…`, where `branchKey` is the
+The R2 layout is `main/<repoId>/{turbo,sccache,go,archive,fingerprint}/…` and
+`ramas/<repoId>/<branchKey>/{turbo,sccache,go,archive,fingerprint}/…`, where `branchKey` is the
 first 16 hex characters of `sha256(branch)`. Fingerprints live at
 `ramas/<repoId>/<branchKey>/fingerprint/<sandbox|ci>` and
 `main/<repoId>/fingerprint/ci`.
@@ -101,6 +106,8 @@ with "no OIDC token".
 | `fingerprint` | `"true"` | prints the cache fingerprint after the session |
 | `fingerprint-compare` | `"true"` | uploads CI's fingerprint and, on the branch tier, compares it with the sandbox's: one `::warning` per differing key line, plus a job summary table |
 | `turbo-summary` | `"true"` | exports `TURBO_RUN_SUMMARY=true` (unless the job sets it) so the report action can count Turbo hits |
+| `gocache` | `false` | `"true"`/`auto` installs `ci-cache-go` and exports `GOCACHEPROG`; `auto` requires Go 1.24+ |
+| `gocache-version`, `gocache-sha256`, `gocache-source`, `gocache-trimpath` | pinned/defaults | ci-cache-go release, verification, release-or-build installation, and automatic `-trimpath` |
 
 **Outputs:** `tier`, `branch`, `expires-at`, `workdir` and
 `fingerprint-compare` (`match`, `mismatch`, `none`, `skipped`, `error`).
@@ -111,8 +118,9 @@ with `if: always()` and `continue-on-error: true`. It writes a table to the
 job summary: tier and branch, sccache hits/misses and hit rate (plus an
 estimate of the compile time saved, with 10 or more compilations to average),
 Turbo tasks from cache and their task time saved (from `.turbo/runs/*.json`,
-written thanks to `TURBO_RUN_SUMMARY`), and the fingerprint comparison. It
-never fails the job.
+written thanks to `TURBO_RUN_SUMMARY`), Go cache hits/bytes/errors from
+`go-stats/*.json`, archive restores/saves from `archives.jsonl`, and the fingerprint
+comparison. It never fails the job.
 
 **Exported to `$GITHUB_ENV`**
 
@@ -127,6 +135,9 @@ never fails the job.
   `CARGO_INCREMENTAL=0`. If the server fails to start, the action emits a
   `::warning::` and the run compiles without sccache.
 - It adds the sccache directory to `$GITHUB_PATH`.
+- With ci-cache-go: `GOCACHEPROG`, `CI_CACHE_GO_URL`, `CI_CACHE_GO_TOKEN`,
+  `CI_CACHE_GO_STATS_DIR`, `CI_CACHE_GO_READONLY=1` on `main-ro`, and normally
+  `-trimpath` in `GOFLAGS`.
 - `TURBO_RUN_SUMMARY=true`, unless the job sets it (`turbo-summary`), for
   the report action.
 

@@ -29,11 +29,11 @@ describe("/v1/stats/repos SQL", () => {
   it("branches of every repo, rama (branch) tier only", () => {
     expect(repoBranchesSql("ci_cache", "24h")).toBe(
       [
-        "SELECT blob1 AS repo_id, blob7 AS branch, blob3 AS kind, blob5 AS result, blob6 AS writer_kind,",
+        "SELECT blob1 AS repo_id, blob7 AS branch, blob3 AS kind, blob4 AS protocol, blob5 AS result, blob6 AS writer_kind,",
         "  SUM(_sample_interval) AS requests",
         "FROM ci_cache",
         "WHERE timestamp > NOW() - INTERVAL '24' HOUR AND blob2 = 'rama'",
-        "GROUP BY repo_id, branch, kind, result, writer_kind",
+        "GROUP BY repo_id, branch, kind, protocol, result, writer_kind",
         "LIMIT 10000",
         "FORMAT JSON",
       ].join("\n"),
@@ -65,9 +65,9 @@ describe("/v1/stats/repos shape", () => {
         { repo_id: "x", repo: "", result: "hit", requests: 1, bytes: 1, duration_ms: 1, last_seen: "2026-11-15 00:00:00" },
       ],
       [
-        { repo_id: "7", branch: "feature/bad", kind: "sandbox", result: "write", writer_kind: "sandbox", requests: 25 },
-        { repo_id: "7", branch: "feature/bad", kind: "ci", result: "miss", writer_kind: "", requests: 25 },
-        { repo_id: "4242", branch: "feature/ok", kind: "sandbox", result: "write", writer_kind: "sandbox", requests: 2 },
+        { repo_id: "7", branch: "feature/bad", kind: "sandbox", protocol: "sccache", result: "write", writer_kind: "sandbox", requests: 25 },
+        { repo_id: "7", branch: "feature/bad", kind: "ci", protocol: "sccache", result: "miss", writer_kind: "", requests: 25 },
+        { repo_id: "4242", branch: "feature/ok", kind: "sandbox", protocol: "archive", result: "write", writer_kind: "sandbox", requests: 2 },
       ],
       { minWrites: 20, knownNames: known },
     );

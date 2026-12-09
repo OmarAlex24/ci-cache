@@ -173,6 +173,7 @@ try {
   const deployed = JSON.parse(readFileSync(join(r.state, "deployed.json"), "utf8"));
   check(deployed.r2_buckets[0].bucket_name === "my-cache" && deployed.main === join(ROOT, "src", "index.ts"), "the copy points at --bucket and at src/index.ts");
   check(deployed.ratelimits[0].namespace_id === "9001" && deployed.vars.CACHE_AUDIENCE === "ci-cache", "keeps the rest of wrangler.jsonc, with --rate-limit-namespace");
+  check(deployed.triggers?.crons?.[0] === "0 */6 * * *" && deployed.vars.ARCHIVE_KEEP_GENERATIONS_MAIN === "3" && deployed.vars.ARCHIVE_KEEP_GENERATIONS_BRANCH === "2", "keeps the cron trigger and archive generation limits");
   check(readFileSync(join(ROOT, "wrangler.jsonc"), "utf8") === wranglerBefore, "wrangler.jsonc is untouched");
   const sessionSecret = r.secret("SESSION_SECRET");
   check(sessionSecret?.length === 64 && /^[A-Za-z0-9+/=]+$/.test(sessionSecret), "SESSION_SECRET: 48 random bytes, base64, through stdin");

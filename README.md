@@ -1,8 +1,9 @@
 # ci-cache
 
 A remote build cache for GitHub Actions and for coding agents, on your own Cloudflare
-account. One Worker stores the **Turbo** cache (Remote Cache API v8) and the **sccache**
-cache (WebDAV backend, for Rust) per repository in R2. A `main/` tier is written only by CI
+account. One Worker stores the **Turbo** cache (Remote Cache API v8), the **sccache**
+cache (WebDAV backend, for Rust), the **Go** build cache (`GOCACHEPROG`) and portable
+**archives** (the `cache` action) per repository in R2. A `main/` tier is written only by CI
 on `main`; each branch has its own tier, written by that branch's CI and, optionally, by
 the sandbox an agent builds it in.
 
@@ -21,7 +22,7 @@ Most adopters start here, and sandboxes can come later. You need a Cloudflare ac
 R2 enabled and a workers.dev subdomain: new to Cloudflare? Read
 [Before you start: Cloudflare](#before-you-start-cloudflare) first.
 
-1. **Deploy the Worker** (one R2 bucket, two lifecycle rules, a few secrets) from a clone of
+1. **Deploy the Worker** (one R2 bucket, three lifecycle rules, a few secrets) from a clone of
    this repo, with node and pnpm:
 
    ```sh
@@ -99,7 +100,8 @@ PR's CI:
    `GET /v1/stats/branches` shows how much of the sandbox's work CI reused ([Metrics](#metrics)).
 
 Agents working on this repo, or connecting another repo to it, start at
-[`AGENTS.md`](AGENTS.md). The [`skill/ci-cache`](skill/ci-cache) Claude Code skill automates
+[`AGENTS.md`](AGENTS.md); a copy-paste prompt for a coding agent is
+[`docs/agent-setup-prompt.md`](docs/agent-setup-prompt.md). The [`skill/ci-cache`](skill/ci-cache) Claude Code skill automates
 onboarding a repo (audit, keys, CI and sandbox wiring, measurement). Install it as a plugin
 from this repo:
 
@@ -190,6 +192,8 @@ runs against `wrangler dev` in `scripts/e2e/`.
 | Technology | Status | Notes |
 | --- | --- | --- |
 | Turbo (TS/JS monorepos) | Tested (e2e) | Remote Cache API v8 at `/v8/artifacts`; e2e with turbo 2.11.10 |
+| Go via GOCACHEPROG | Tested (e2e) | `ci-cache-go` speaks `/v1/go/`; the action installs it by SHA-256 and the report reads its per-process stats |
+| Portable archives | Tested (e2e) | `OmarAlex24/ci-cache/cache@v1` stores CICA0001 zstd archives in `/v1/archive/` with multipart upload and sha256 dedupe |
 | Rust via sccache | Tested (e2e) | sccache 0.19.0, WebDAV at `/dav/`; e2e with `cargo build` on a two-crate workspace. The action installs sccache by SHA-256 on Linux x86_64 and aarch64 (both pinned); the e2e runs that install in Docker (ubuntu:24.04) on the host's architecture only |
 | C/C++ via sccache | Should work, untested | Nothing in `/dav/` is Rust-specific. But `sccache: auto` only detects a `Cargo.toml` and the action only exports `RUSTC_WRAPPER`: set `sccache: "true"` and your own launcher (`CMAKE_C_COMPILER_LAUNCHER=sccache`, `CC="sccache gcc"`, …) |
 | Docker / BuildKit layers | Not served by ci-cache | The skill recommends BuildKit `type=gha` (the Actions cache); ci-cache has no Docker credentials or registry API |
@@ -207,6 +211,9 @@ pnpm store or `~/.cargo/registry`. Package managers matter only through the tool
   pnpm, yarn and bun should work, untested: Turbo hashes their lockfiles and ci-cache only
   stores the resulting artifacts. This repo itself uses pnpm for its own development.
 - **Through sccache**: cargo is tested.
+- **Through `GOCACHEPROG`**: Go module builds and test binaries are tested. `GOMODCACHE`
+  downloads are source/module-install data, so use the archive cache for them when they
+  are large.
 - Install caches stay where they are (`setup-node`'s cache, `Swatinem/rust-cache` for
   `~/.cargo`). Under `mount-workdir` pnpm can't hard-link from a store restored on the other
   side of the bind mount (EXDEV); `skill/ci-cache/references/turbo.md` has the options.
@@ -225,7 +232,7 @@ flowchart TB
   subgraph worker["ci-cache Worker (Hono)"]
     direction LR
     S["POST /v1/session<br/>verifies OIDC or sk_,<br/>picks the tier from the identity,<br/>signs an HMAC token (6 h)"]
-    C["/v8/artifacts (Turbo)<br/>/dav (sccache)<br/>/v1/fingerprint<br/>verify the token only"]
+    C["/v8/artifacts (Turbo)<br/>/dav (sccache)<br/>/v1/go (GOCACHEPROG)<br/>/v1/archive (archives)<br/>/v1/fingerprint<br/>verify the token only"]
     ST["GET /v1/stats*<br/>rk_ key"]
   end
 
@@ -282,12 +289,14 @@ sequenceDiagram
   else nobody did
     W-->>CI: 404, CI builds and writes to the branch
   end
-  Note over CI: report step: job summary with tier,<br/>sccache and Turbo hits, fingerprint result
+  Note over CI: report step: job summary with tier,<br/>sccache, Turbo, Go and archive rows,<br/>fingerprint result
 ```
 
 - `repoId` is the numeric GitHub repo id (it doesn't change on a rename).
 - `branchKey` is the first 16 hex characters of `sha256(branch name)`.
-- The tier comes first in the key, so expiry is **2 R2 rules for every repo**.
+- The tier comes first in the key, so expiry is **2 content lifecycle rules for every
+  repo** (`ramas-7d`, `main-30d`), plus `abort-mpu-1d` for incomplete archive multipart
+  uploads.
 - The branch tier's wire value is `rama` and its R2 prefix is `ramas/` (with the lifecycle
   rule `ramas-7d`). These are fixed identifiers of the API and the bucket layout; renaming
   them would orphan existing objects and break clients.
@@ -350,10 +359,15 @@ Full detail in [`openapi.yaml`](openapi.yaml).
 | `POST /v8/artifacts` | session | batch lookup |
 | `POST /v8/artifacts/events` | session | turbo events (validated and dropped) |
 | `GET`/`PUT`/`PROPFIND /dav/...` | session | WebDAV for sccache |
+| `GET`/`HEAD`/`PUT /v1/go/{actionId}` | session | Go build cache objects for `GOCACHEPROG` |
+| `POST /v1/archive/resolve` | session | exact/prefix archive key resolution |
+| `POST /v1/archive/uploads`, `PUT /v1/archive/uploads/parts/{n}`, `POST /v1/archive/uploads/complete` | session | archive upload session, parts and completion |
+| `GET /v1/archive/blobs/{source}/{blobId}` | session | archive bytes, with one optional range |
 | `PUT`/`GET /v1/fingerprint` | session | stores the session's cache fingerprint / returns the one to compare against ([Fingerprints](#sandbox-vs-ci-fingerprints)) |
 | `GET /v1/stats?repo=&range=` | `rk_...` | hits, misses, bytes, time saved, by tier, kind and protocol |
-| `GET /v1/stats/branches?repo=&range=` | `rk_...` | reuse per branch and `reuseAlert` |
+| `GET /v1/stats/branches?repo=&range=&includeDiff=` | `rk_...` | reuse per branch and per protocol, `reuseAlert`, optional server-side fingerprint diffs |
 | `GET /v1/stats/repos?range=` | `rk_...` | the repos with traffic: name, totals, `lastSeenAt` and how many branches have `reuseAlert` |
+| `GET /v1/stats/storage` | `rk_...` | exact R2 bytes/objects by repo, tier and protocol; AE estimate before the first cron snapshot |
 
 ## sccache (WebDAV)
 
@@ -410,7 +424,7 @@ name or value mentions a token, key, secret, password, credential or auth, redac
 values and `user:password@` in URLs, and `ci-cache-env.sh` refuses to upload one containing
 its key or token. The sandbox's values only reach CI's log escaped. Fingerprints live under
 the session's tier prefix (`ramas/<repoId>/<branchKey>/fingerprint/<kind>`,
-`main/<repoId>/fingerprint/ci`), so the two lifecycle rules expire them, and they are not
+`main/<repoId>/fingerprint/ci`), so the tier lifecycle rules expire them, and they are not
 counted in the metrics.
 
 The comparison sees the job's environment when the action runs: a variable set only on a
@@ -427,7 +441,7 @@ Every cache request (a GET or PUT of an object; not HEADs, the batch lookup or
 | `blob1` | repoId |
 | `blob2` | tier: `main` \| `main-ro` \| `rama` (branch) |
 | `blob3` | session kind: `ci` \| `sandbox` |
-| `blob4` | protocol: `turbo` \| `sccache` |
+| `blob4` | protocol: `turbo` \| `sccache` \| `go` \| `archive` |
 | `blob5` | result: `hit` \| `hit-main` \| `miss` \| `write` |
 | `blob6` | writer-kind of the object read (`ci` \| `sandbox`; empty on misses) |
 | `blob7` | the session's branch |
@@ -439,9 +453,11 @@ Every cache request (a GET or PUT of an object; not HEADs, the batch lookup or
 Analytics Engine SQL API and sums `_sample_interval` (not `COUNT()`), so counts stay correct
 if AE samples. AE keeps data for 3 months: the maximum range is `90d`.
 
-`reuseAlert` in `/v1/stats/branches` is `true` when the sandbox wrote at least
-`REUSE_ALERT_MIN_WRITES` objects on a branch and that branch's CI hit none of them: it
-almost always means something enters the cache keys differently.
+`reuseAlert` in `/v1/stats/branches` is evaluated **per protocol**: it is `true` when any
+protocol wrote at least `REUSE_ALERT_MIN_WRITES` objects on a branch and that branch's CI
+hit none of that protocol's sandbox objects. One reused archive therefore cannot hide
+hundreds of missed Rust or Go compilations. `includeDiff=true` attaches a redacted,
+stack-aware sandbox-vs-CI fingerprint diff to up to ten alert branches.
 
 `/v1/stats/repos` lists the repos that had traffic in the range, without asking for their
 ids: the name (from `blob8`; for old data points, from `SANDBOX_KEYS`; otherwise `null`), the
@@ -479,7 +495,9 @@ R2 body keeps streaming afterwards). `curl -w '%{time_starttransfer}
 | `SESSION_TTL_SECONDS` | `21600` (6 h) | session token lifetime |
 | `MAX_ARTIFACT_BYTES` | `104857600` (100 MB) | per-object cap on PUT |
 | `METRICS_DATASET` | `ci_cache` | AE dataset; must match the `METRICS` binding |
-| `REUSE_ALERT_MIN_WRITES` | `20` | `reuseAlert` threshold |
+| `REUSE_ALERT_MIN_WRITES` | `20` | per-protocol `reuseAlert` threshold |
+| `ARCHIVE_KEEP_GENERATIONS_MAIN` | `3` | archive generations kept per key family in `main/`; `0` disables pruning there |
+| `ARCHIVE_KEEP_GENERATIONS_BRANCH` | `2` | archive generations kept per key family in branch tiers; `0` disables pruning there |
 | `RATE_LIMIT_BAD_CREDENTIALS` | `true` | `false` turns off the rate limit on bad credentials without removing the binding |
 
 ### Rate limit on bad credentials
@@ -549,8 +567,9 @@ instance):
    stdin; it skips this check when it can't tell, for example with several accounts and no
    `CLOUDFLARE_ACCOUNT_ID`);
 1. creates the R2 bucket if missing (`--bucket`, default `ci-cache`; `--location` is a
-   location hint and only applies to a new bucket) and the two lifecycle rules
-   (`ramas-7d` on `ramas/`, `main-30d` on `main/`), skipping the ones that exist;
+   location hint and only applies to a new bucket) and the three lifecycle rules
+   (`ramas-7d` on `ramas/`, `main-30d` on `main/`, and `abort-mpu-1d` for incomplete
+   multipart uploads), skipping the ones that exist;
 2. deploys with `wrangler deploy --config <temporary copy> --name <name> --var
    ALLOWED_OWNERS:<owners>`. The temporary copy is `wrangler.jsonc` with `bucket_name` set to
    `--bucket` (and `namespace_id` to `--rate-limit-namespace`, and the custom domain of
@@ -637,6 +656,19 @@ hostname throttles floods before they become Worker requests you pay for. The Fr
 allows one rule, counted per IP over 10 s; paid plans allow more rules and longer periods.
 Remember that CI runners share IPs: keep the threshold well above what a busy CI run sends.
 
+### Storage inventory and archive generation pruning
+
+`wrangler.jsonc` schedules the Worker every 6 hours (`triggers.crons`). The cron scans the
+bucket with cursor-resumable R2 pagination, writes exact object/byte counts to
+`main/0/storage-snapshot.json`, and prunes superseded archive key generations. Generation
+families use the same trailing-digest/run-id stripping rule as `prune/action.yml`; the
+defaults keep 3 generations in `main/` and 2 in each branch tier. Before deleting a blob,
+the scan verifies that no surviving archive key in the same scope references it, which
+keeps same-tier sha256 dedupe safe. `GET /v1/stats/storage` serves the snapshot, falling
+back to an Analytics Engine write-bytes estimate until the first complete scan exists.
+The scan and snapshot objects are internal and live under `main/0/`, inside the existing
+`main/` lifecycle rule.
+
 ## Limits
 
 - **100 MB per request**: a Worker's body limit (Free and Pro plans; Business 200 MB,
@@ -692,6 +724,11 @@ its host and the tokens (`::add-mask::`) and exports:
   `sccache-sha256`) and exports `RUSTC_WRAPPER=sccache`, `SCCACHE_WEBDAV_ENDPOINT=<url>/dav`,
   `SCCACHE_WEBDAV_TOKEN`, `SCCACHE_WEBDAV_DISABLE_CREATE_DIR=true` (no `PROPFIND` before each
   write) and `CARGO_INCREMENTAL=0`.
+- If Go caching is enabled (`gocache: "true"`; `auto` when Go 1.24+ is present): installs
+  `ci-cache-go` pinned by version and SHA-256 (or `gocache-source: build` for an exact
+  pre-release checkout), exports `GOCACHEPROG`, `CI_CACHE_GO_URL`, `CI_CACHE_GO_TOKEN`,
+  `CI_CACHE_GO_STATS_DIR` and usually adds `-trimpath` to `GOFLAGS`. `main-ro` gets
+  `CI_CACHE_GO_READONLY=1`.
 - `mount-workdir` mounts the checkout with `sudo mount --bind "$GITHUB_WORKSPACE"
   <workdir-path>` so that sccache keys match the sandboxes'. `workdir-path` is where your
   sandboxes clone the repo, `/home/user/<repo>` by default (Boat's path); set it to your
@@ -731,6 +768,8 @@ It writes one table to the job summary (`$GITHUB_STEP_SUMMARY`):
 | Session | the tier and branch the setup action got (inputs `tier`/`branch` override them) |
 | sccache | hits, misses and hit rate from `sccache --show-stats --stats-format json`, if sccache is on `PATH`, and an **estimate** of the compile time the hits saved (below) |
 | Turbo | tasks from cache vs executed (and how many from the remote cache), and the task time saved: the sum of each task's `timeSaved` in the `.turbo/runs/*.json` this job wrote (how long the cached task took when it ran). The setup action exports `TURBO_RUN_SUMMARY=true` so no `--summarize` is needed |
+| Go | local/remote hits, misses, hit rate, bytes read/written, remote read time, oversized-write skips and remote errors, aggregated from `$RUNNER_TEMP/ci-cache/go-stats/*.json` |
+| Archives | exact/prefix/missed restores, source tiers, restored bytes and wall time, plus saves in the same job, from `$RUNNER_TEMP/ci-cache/archives.jsonl` |
 | Fingerprint vs sandbox | the result of the setup action's comparison (`match`, the number of key lines that differ, no sandbox fingerprint, or skipped) |
 
 The sccache estimate is hits × (this job's total compile time ÷ its compilations), minus the
@@ -745,6 +784,17 @@ Composite actions have no post steps, which is why it is a separate action. scca
 need the server alive until then: set `SCCACHE_IDLE_TIMEOUT: "0"` in the job's `env:`.
 Turbo summaries are looked for under `working-directory` (default the setup action's
 `workdir`), up to 4 levels deep.
+
+### Large archives: `cache/action.yml`
+
+`OmarAlex24/ci-cache/cache@v1` is a drop-in-shaped replacement for `actions/cache` for
+large, portable directories. It takes `path`, `key`, `restore-keys`, `lookup-only`,
+`fail-on-cache-miss` and `compression-level`, restores a CICA0001 zstd archive through
+`/v1/archive/`, and saves in the action's post step. Uploads are streamed, multipart for
+large files, SHA-256 verified, and deduplicated server-side by content hash. Typical uses
+are `GOMODCACHE`, Playwright browsers, pnpm or uv stores, DuckDB data and generated
+dependency directories. As with `actions/cache`, a key must be portable across the CI
+machines that use it.
 
 ### GitHub Actions cache cleanup: `prune/action.yml`
 
@@ -818,12 +868,14 @@ label without printing it and merges its hash into the `SANDBOX_KEYS` map you up
 checked against a SHA-256 embedded in the installer, and a mismatch installs nothing:
 
 ```sh
-ref=v1.0.0   # a release tag (immutable) or a full commit SHA
+ref=v1.2.0   # a release tag (immutable) or a full commit SHA
 curl -fsSL "https://raw.githubusercontent.com/OmarAlex24/ci-cache/$ref/scripts/install-sandbox.sh" |
-  bash -s -- --ref "$ref" --rust      # --rust also installs sccache (Linux x86_64/aarch64)
+  bash -s -- --ref "$ref" --rust --go  # --rust adds sccache; --go adds ci-cache-go
 ```
 
-It puts `ci-cache-env.sh`, `ci-cache-hook.sh` and `cache-fingerprint.sh` in `~/.ci-cache/`
+`--go` and the portable `cache/` action require v1.2.0 or newer (or a commit SHA that
+includes them); v1.0.0 predates both. It puts `ci-cache-env.sh`, `ci-cache-hook.sh`, `cache-fingerprint.sh`, the
+`ci-cache-archive` CLI and its library in `~/.ci-cache/`
 (`--dir` for another place; `CI_CACHE_SOURCE` for a fork's raw URL). From a checkout:
 `bash scripts/install-sandbox.sh [--rust]`.
 
@@ -859,8 +911,9 @@ hook on whatever launches the agent:
 BASH_ENV=$HOME/.ci-cache/ci-cache-hook.sh
 ```
 
-In T3 Code on Boat, this belongs in t3-boat-sentinel's per-project `bashEnv` field once that
-field ships. The hook is silent, preserves the command's exit status and shell options, and
+In T3 Code on Boat, this belongs in t3-boat-sentinel's per-project `bashEnv` field;
+projects that opt into the integration use `ciCache: true` and keep `BASH_ENV` pointed at
+the hook. The hook is silent, preserves the command's exit status and shell options, and
 sources `~/.ci-cache.env` (or `CI_CACHE_ENV_FILE`) in every fresh shell. When `CI_CACHE_URL`
 or `CI_CACHE_SANDBOX_KEY` is missing it parses only those two `export` lines from Boat's
 `/run/ascii-secrets/env.sh` (`CI_CACHE_HOOK_SECRETS_FILE` overrides the path); it never
@@ -905,8 +958,8 @@ event, runner type and branch filter).
 
 ## Adding support for your stack
 
-ci-cache speaks two protocols today. A third one (Go's `GOCACHEPROG`, Bazel's or Gradle's
-HTTP cache, Nx, …) follows the same path:
+ci-cache speaks four cache protocols today (Turbo, sccache/WebDAV, Go and portable
+archives). Another one (Bazel's or Gradle's HTTP cache, Nx, …) follows the same path:
 
 1. **A route** in `src/<protocol>/routes.ts`, like [`src/turbo/routes.ts`](src/turbo/routes.ts)
    and [`src/dav/routes.ts`](src/dav/routes.ts): validate the path, read through
@@ -919,7 +972,8 @@ HTTP cache, Nx, …) follows the same path:
    cover it.
 3. **Metrics** via `recordCacheEvent` in [`src/metrics/record.ts`](src/metrics/record.ts):
    the protocol lands in `blob4`. Add it to `PROTOCOLS` in `src/stats/queries.ts` so
-   `/v1/stats` reports it under `byProtocol`.
+   `/v1/stats` reports it under `byProtocol`, and include it in the storage inventory
+   parser in `src/storage/maintenance.ts`.
 4. **[`openapi.yaml`](openapi.yaml)**: the new paths, and the protocol in the `byProtocol`
    schema.
 5. **Client env vars** in [`setup/setup.sh`](setup/setup.sh) (CI) and
@@ -943,14 +997,14 @@ protocol and a link to its docs.
 
 ## Why there is no dashboard
 
-ci-cache is an engine, not a UI. Its metrics are a stable, documented JSON API: `/v1/stats`,
-`/v1/stats/branches` and `/v1/stats/repos`, described in OpenAPI 3.1 and read with
-read-only `rk_` keys that can be scoped to a set of repos. The Worker has no sessions,
-cookies or login for people, and keeping it that way keeps its attack surface to tokens
-only.
+ci-cache is an engine, not a UI. The Worker intentionally stays API-only: no cookies,
+login, sessions for people or embedded frontend. Its metrics are a stable, documented JSON
+API (`/v1/stats`, `/v1/stats/branches`, `/v1/stats/repos` and `/v1/stats/storage`), described
+in OpenAPI 3.1 and read with read-only `rk_` keys that can be scoped to repos.
 
-To see the numbers, fork it and add a UI, or build a dashboard on the API: generate a client
-from [`openapi.yaml`](openapi.yaml) with any OpenAPI generator, and give it an `rk_` key.
+An optional standalone local SQLite `dashboard/` can consume those `/v1/stats*` endpoints
+without changing the Worker's trust boundary or deployment. Generate a client from
+[`openapi.yaml`](openapi.yaml), or build any other frontend, and give it an `rk_` key.
 
 ## Development
 

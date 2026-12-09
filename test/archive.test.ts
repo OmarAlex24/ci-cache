@@ -286,7 +286,12 @@ describe("archive cache worker", () => {
     const bytes = new TextEncoder().encode("token-test");
     const upload = await createUpload(sandbox(branch), unique("token"), bytes);
     const token = String(upload.body.uploadToken);
-    const tampered = `${token.slice(0, -1)}${token.endsWith("a") ? "b" : "a"}`;
+    // Flip a character in the middle of the signature. The final base64url character can
+    // contain padding bits, so changing it does not always change the decoded signature.
+    const signatureStart = token.indexOf(".") + 1;
+    const signatureIndex = signatureStart + Math.min(4, Math.max(0, token.length - signatureStart - 2));
+    const signatureChar = token[signatureIndex] ?? "a";
+    const tampered = `${token.slice(0, signatureIndex)}${signatureChar === "a" ? "b" : "a"}${token.slice(signatureIndex + 1)}`;
     for (const bad of [tampered, token.replace(/^./u, token.startsWith("a") ? "b" : "a")]) {
       const res = await call(sandbox(branch), "PUT", "/v1/archive/uploads/single", {
         body: bytes,

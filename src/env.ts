@@ -34,6 +34,10 @@ export interface Env {
   METRICS_DATASET?: string;
   /** Sandbox writes on a branch from which an alert is raised if CI reused none of them. */
   REUSE_ALERT_MIN_WRITES?: string;
+  /** Archive generations kept per family in main/ (default 3; 0 disables pruning there). */
+  ARCHIVE_KEEP_GENERATIONS_MAIN?: string;
+  /** Archive generations kept per family in branch tiers (default 2; 0 disables pruning there). */
+  ARCHIVE_KEEP_GENERATIONS_BRANCH?: string;
   /** "false" turns off the rate limit on failed credentials (the binding sets the number). */
   RATE_LIMIT_BAD_CREDENTIALS?: string;
 }
