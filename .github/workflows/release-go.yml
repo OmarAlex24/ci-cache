@@ -84,7 +84,7 @@ jobs:
           mkdir release
           mv artifacts/*.tar.gz release/
           (cd release && sha256sum *.tar.gz > SHA256SUMS)
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "ci-cache $TAG" --generate-notes
+          if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "ci-cache $TAG" --generate-notes
           fi
-          gh release upload "$TAG" release/* --clobber
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" release/* --clobber
