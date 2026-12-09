@@ -1,7 +1,7 @@
 import { ArrowDownRight, ArrowUpRight, Info } from "lucide-react";
 import type { ReactNode } from "react";
 
-import type { HitSplit } from "../../../server/types.ts";
+import type { HitSplit, StorageSource } from "../../../server/types.ts";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "@/components/ui/tooltip";
 import { formatPct } from "@/lib/format";
 import { protocolMeta } from "@/lib/protocols";
@@ -104,6 +104,22 @@ export function SectionTitle({ title, children, hint }: { title: string; childre
       </div>
       {children}
     </div>
+  );
+}
+
+export const STORAGE_ESTIMATE_HINT =
+  "Estimated from the bytes written (main/ over 30 days, ramas/ over 7) until the Worker's storage cron finishes its first exact R2 listing; it runs every 6 hours. Overwritten, deduplicated or expired objects make the estimate differ from R2.";
+
+/** Marks storage numbers that are Analytics Engine write estimates, not the cron's exact R2 listing. */
+export function EstimateBadge({ source }: { source: StorageSource | null }) {
+  if (source !== "ae_estimate") return null;
+  return (
+    <span
+      className="inline-flex h-[18px] shrink-0 items-center rounded border border-warning/30 bg-warning/10 px-1.5 font-medium text-[11px] text-warning-foreground"
+      title={STORAGE_ESTIMATE_HINT}
+    >
+      Estimate
+    </span>
   );
 }
 

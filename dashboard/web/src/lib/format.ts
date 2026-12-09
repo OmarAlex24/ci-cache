@@ -30,6 +30,11 @@ export function formatCount(value: number): string {
   return Math.round(value).toLocaleString("en-US");
 }
 
+/** "Go", "Go and sccache", "Go, sccache and Turbo" (no serial comma, like the rest of the copy). */
+export function formatList(items: string[]): string {
+  return new Intl.ListFormat("en-GB", { type: "conjunction" }).format(items);
+}
+
 export function formatUsd(value: number | null): string {
   if (value === null || !Number.isFinite(value)) return "–";
   if (value === 0) return "$0";

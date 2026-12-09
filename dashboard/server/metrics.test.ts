@@ -75,9 +75,10 @@ describe("costs", () => {
   });
 
   it("has no R2 estimate without storage numbers", () => {
-    const costs = costsOf({ ...emptyCounters(), bytesRead: 1e9 }, null, "30d");
+    const costs = costsOf({ ...emptyCounters(), bytesRead: 1e9 }, null, "ae_estimate", "30d");
     assert.equal(costs.r2MonthlyUsd, null);
     assert.equal(costs.storageBytes, null);
+    assert.equal(costs.storageSource, null, "no source without storage numbers");
     assert.ok(costs.s3EgressMonthlyUsd > 0);
   });
 });

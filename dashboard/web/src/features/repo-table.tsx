@@ -5,7 +5,7 @@ import type { RepoSummary } from "../../../server/types.ts";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { formatBytes, formatDuration, formatPct, splitRepo } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { HitBar, Panel, ProtocolTags, SectionTitle } from "./common";
+import { EstimateBadge, HitBar, Panel, ProtocolTags, SectionTitle } from "./common";
 
 type SortKey = "repo" | "hit" | "timeSaved" | "reuse" | "storage" | "alerts";
 
@@ -99,7 +99,15 @@ export function RepoTable({ repos, hrefFor, storageAvailable }: { repos: RepoSum
                       <span className="w-12 text-sm tabular-nums">{formatPct(r.hit.rate)}</span>
                     </div>
                   </TableCell>
-                  <TableCell className="text-right text-sm tabular-nums">{formatDuration(r.totals.timeSavedMs)}</TableCell>
+                  <TableCell className="text-right text-sm tabular-nums">
+                    {r.totals.timeSavedMs > 0 || r.protocols.includes("turbo") ? (
+                      formatDuration(r.totals.timeSavedMs)
+                    ) : (
+                      <span className="text-muted-foreground" title="Only Turbo records the time a hit saves">
+                        –
+                      </span>
+                    )}
+                  </TableCell>
                   <TableCell className="text-right text-sm tabular-nums">
                     {r.reuse.rate === null ? <span className="text-muted-foreground">–</span> : formatPct(r.reuse.rate, 0)}
                   </TableCell>
@@ -112,12 +120,12 @@ export function RepoTable({ repos, hrefFor, storageAvailable }: { repos: RepoSum
                           <span className="rounded-l-full bg-hit-own" style={{ width: `${(r.storage.mainBytes / maxStorage) * 100}%` }} />
                           <span className="rounded-r-full bg-hit-main" style={{ width: `${(r.storage.ramaBytes / maxStorage) * 100}%` }} />
                         </div>
-                        <span className="text-xs tabular-nums">
+                        <span className="inline-flex items-center gap-1.5 text-xs tabular-nums">
                           {formatBytes(stored)}
                           <span className="text-muted-foreground">
-                            {" "}
                             · main {formatBytes(r.storage.mainBytes)} · ramas {formatBytes(r.storage.ramaBytes)}
                           </span>
+                          <EstimateBadge source={r.storage.source} />
                         </span>
                       </div>
                     )}

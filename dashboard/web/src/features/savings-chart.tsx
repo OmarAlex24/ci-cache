@@ -41,7 +41,7 @@ export function SavingsChart({ trend, protocols, range, title = "Savings over ti
   const [metric, setMetric] = useState<Metric>("timeSavedMs");
   const m = METRICS[metric];
 
-  // Only protocols that contribute to this metric: sccache reports no task time.
+  // Only protocols that contribute to this metric: only Turbo reports task time.
   const series = useMemo(
     () => protocols.filter((p) => trend.some((point) => (point.byProtocol[p]?.[metric] ?? 0) > 0)),
     [protocols, trend, metric],
@@ -101,10 +101,19 @@ export function SavingsChart({ trend, protocols, range, title = "Savings over ti
           ))}
         </ul>
       </div>
+      {metric === "timeSavedMs" && (
+        <p className="-mt-2 text-muted-foreground text-xs">
+          Turbo only: the task time Turbo recorded (x-artifact-duration) for each artifact hit. sccache, Go and archive hits record no duration; their savings show in the hit rate and in Data served.
+        </p>
+      )}
 
       {data.length < 2 || series.length === 0 ? (
-        <div className="grid min-h-56 flex-1 place-items-center rounded-lg border border-dashed text-muted-foreground text-sm">
-          {data.length < 2 ? "The trend needs two polls in different " + (range === "24h" ? "hours" : "days") + "." : `No ${m.label.toLowerCase()} reported in this range.`}
+        <div className="grid min-h-56 flex-1 place-items-center rounded-lg border border-dashed p-6 text-center text-muted-foreground text-sm">
+          {data.length < 2
+            ? "The trend needs two polls in different " + (range === "24h" ? "hours" : "days") + "."
+            : metric === "timeSavedMs"
+              ? "No Turbo hits in this range, and only Turbo records the time a hit saves. Switch to Data served."
+              : `No ${m.label.toLowerCase()} reported in this range.`}
         </div>
       ) : (
         <div className="-mx-1 flex min-h-64 flex-1 flex-col">

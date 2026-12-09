@@ -15,7 +15,7 @@ import {
 } from "./db.ts";
 import { addCounters, GB } from "./metrics.ts";
 import { emptyCounters } from "./parse.ts";
-import type { BranchRow, Counters, FingerprintDiffEntry, Kind, Protocol, Tier } from "./types.ts";
+import type { BranchProtocolReuse, BranchRow, Counters, FingerprintDiffEntry, Kind, Protocol, Tier } from "./types.ts";
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -27,6 +27,10 @@ interface ProtocolModel {
   readsPerHour: number;
   hitRate: number;
   bytesPerHit: number;
+  /**
+   * Only Turbo: the Worker stores Turbo's x-artifact-duration with each artifact and adds it
+   * up on hits. sccache, Go and archive requests carry no duration, so they record 0.
+   */
   savedMsPerHit: number;
   /** Share of the repo's stored bytes. */
   storageShare: number;
@@ -40,6 +44,11 @@ interface DemoBranch {
   ciHitsOnSandboxObjects: number;
   /** Ranges the branch had traffic in. */
   ranges: StoredRange[];
+  /**
+   * Protocols whose cache keys differ between the sandbox and CI: CI hits none of their
+   * sandbox objects, and the other protocols account for all of ciHitsOnSandboxObjects.
+   */
+  stalled?: Protocol[];
   fingerprintDiff?: FingerprintDiffEntry[];
 }
 
@@ -79,7 +88,7 @@ export const DEMO_REPOS: RepoModel[] = [
     repo: "OmarAlex24/webservice_panel",
     protocols: {
       turbo: { readsPerHour: 95, hitRate: 0.89, bytesPerHit: 3.82 * MB, savedMsPerHit: 1_600, storageShare: 0.31 },
-      archive: { readsPerHour: 7, hitRate: 0.95, bytesPerHit: 390 * MB, savedMsPerHit: 9_310, storageShare: 0.69 },
+      archive: { readsPerHour: 7, hitRate: 0.95, bytesPerHit: 390 * MB, savedMsPerHit: 0, storageShare: 0.69 },
     },
     mainGb: 2.8,
     ramaGb: 0.8,
@@ -93,7 +102,7 @@ export const DEMO_REPOS: RepoModel[] = [
     repoId: 915530072,
     repo: "OmarAlex24/zumith-v2",
     protocols: {
-      go: { readsPerHour: 420, hitRate: 0.9, bytesPerHit: 0.68 * MB, savedMsPerHit: 190, storageShare: 0.58 },
+      go: { readsPerHour: 420, hitRate: 0.9, bytesPerHit: 0.68 * MB, savedMsPerHit: 0, storageShare: 0.58 },
       turbo: { readsPerHour: 62, hitRate: 0.9, bytesPerHit: 2.92 * MB, savedMsPerHit: 1_400, storageShare: 0.42 },
     },
     mainGb: 1.5,
@@ -108,23 +117,27 @@ export const DEMO_REPOS: RepoModel[] = [
     repoId: 926004819,
     repo: "OmarAlex24/atlas",
     protocols: {
-      go: { readsPerHour: 270, hitRate: 0.86, bytesPerHit: 0.83 * MB, savedMsPerHit: 230, storageShare: 0.34 },
-      archive: { readsPerHour: 5, hitRate: 0.93, bytesPerHit: 457.5 * MB, savedMsPerHit: 10_640, storageShare: 0.66 },
+      go: { readsPerHour: 270, hitRate: 0.86, bytesPerHit: 0.83 * MB, savedMsPerHit: 0, storageShare: 0.34 },
+      archive: { readsPerHour: 5, hitRate: 0.93, bytesPerHit: 457.5 * MB, savedMsPerHit: 0, storageShare: 0.66 },
     },
     mainGb: 2.6,
     ramaGb: 1.3,
     objects: 15_706,
     branches: [
       {
+        // The sandbox builds with another Go and GOFLAGS: CI reuses none of Go's objects,
+        // while the archives (keyed on lockfiles) still hit.
         branch: "feat/duckdb-ingest",
         sandboxWrites: 1284,
         ciReads: 1410,
         ciHits: 702,
-        ciHitsOnSandboxObjects: 0,
+        ciHitsOnSandboxObjects: 13,
         ranges: ALL_RANGES,
+        stalled: ["go"],
+        // Classes as src/fingerprint/diff.ts assigns them with GOCACHEPROG active in CI.
         fingerprintDiff: [
           { class: "KEY", item: "go|go", sandbox: "go1.23.4", ci: "go1.27.4" },
-          { class: "check", item: "go|GOFLAGS", sandbox: "-mod=mod", ci: "-mod=readonly" },
+          { class: "KEY", item: "go|GOFLAGS", sandbox: "-mod=mod -trimpath", ci: "-mod=readonly -trimpath" },
           { class: "info", item: "machine|vCPU / RAM", sandbox: "8 / 31.3 GB", ci: "4 / 15.6 GB" },
         ],
       },
@@ -263,26 +276,35 @@ function insertWindow(db: DatabaseSync, history: History, range: StoredRange, ca
 
 const RANGE_SCALE: Record<string, number> = { "24h": 0.16, "7d": 0.62, "30d": 1 };
 
+/** A branch's row as /v1/stats/branches builds it: counts per protocol, alerts per protocol, totals summed. */
 function branchRow(repo: RepoModel, b: DemoBranch, range: StoredRange): BranchRow {
   const scale = RANGE_SCALE[range] ?? 1;
   const s = (n: number) => Math.round(n * scale);
   const protocols = Object.entries(repo.protocols);
-  const sandboxWrites = s(b.sandboxWrites);
-  const ciHitsOnSandboxObjects = s(b.ciHitsOnSandboxObjects);
+  // Object counts follow read volume, not bytes: archives are few and large.
+  const readsPerHour = protocols.reduce((sum, [, m]) => sum + m.readsPerHour, 0);
+  const share = (m: ProtocolModel) => m.readsPerHour / readsPerHour;
+  const stalled = new Set(b.stalled ?? []);
+  const reusedShare = protocols.reduce((sum, [p, m]) => sum + (stalled.has(p) ? 0 : share(m)), 0);
+  const byProtocol: Record<Protocol, BranchProtocolReuse> = Object.fromEntries(
+    protocols.map(([p, m]) => {
+      const sandboxWrites = s(b.sandboxWrites * share(m));
+      const ciHitsOnSandboxObjects = stalled.has(p) ? 0 : s((b.ciHitsOnSandboxObjects * share(m)) / reusedShare);
+      const reuseAlert = sandboxWrites >= DEMO_REUSE_ALERT_MIN_WRITES && ciHitsOnSandboxObjects === 0;
+      return [p, { sandboxWrites, ciReads: s(b.ciReads * share(m)), ciHits: s(b.ciHits * share(m)), ciHitsOnSandboxObjects, reuseAlert }];
+    }),
+  );
+  const rows = Object.values(byProtocol);
+  const total = (key: "sandboxWrites" | "ciReads" | "ciHits" | "ciHitsOnSandboxObjects") => rows.reduce((sum, r) => sum + r[key], 0);
   return {
     branch: b.branch,
-    sandboxWrites,
-    ciReads: s(b.ciReads),
-    ciHits: s(b.ciHits),
-    ciHitsOnSandboxObjects,
-    reuseAlert: sandboxWrites >= DEMO_REUSE_ALERT_MIN_WRITES && ciHitsOnSandboxObjects === 0,
-    // Object counts follow read volume, not bytes: archives are few and large.
-    byProtocol: Object.fromEntries(
-      protocols.map(([p, m]) => {
-        const share = m.readsPerHour / protocols.reduce((sum, [, x]) => sum + x.readsPerHour, 0);
-        return [p, { sandboxWrites: Math.round(sandboxWrites * share), ciHitsOnSandboxObjects: Math.round(ciHitsOnSandboxObjects * share) }];
-      }),
-    ),
+    sandboxWrites: total("sandboxWrites"),
+    ciReads: total("ciReads"),
+    ciHits: total("ciHits"),
+    ciHitsOnSandboxObjects: total("ciHitsOnSandboxObjects"),
+    // One reused protocol must not hide another that CI never reuses.
+    reuseAlert: rows.some((r) => r.reuseAlert),
+    byProtocol,
     fingerprintDiff: b.fingerprintDiff ?? null,
   };
 }
@@ -321,6 +343,7 @@ export function seedDemo(db: DatabaseSync, now = Date.now()): void {
         {
           repoId: repo.repoId,
           repo: repo.repo,
+          source: "r2_snapshot",
           mainBytes: repo.mainGb * GB,
           ramaBytes: repo.ramaGb * GB,
           totalObjects: repo.objects,

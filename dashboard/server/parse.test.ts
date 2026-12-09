@@ -114,8 +114,33 @@ describe("parseBranches", () => {
     });
     assert.equal(branches.length, 1);
     assert.equal(branches[0]?.reuseAlert, false);
-    assert.deepEqual(branches[0]?.byProtocol, { go: { sandboxWrites: 38, ciHitsOnSandboxObjects: 0 } });
+    assert.deepEqual(branches[0]?.byProtocol, { go: { sandboxWrites: 38, ciReads: 0, ciHits: 0, ciHitsOnSandboxObjects: 0, reuseAlert: false } });
     assert.deepEqual(branches[0]?.fingerprintDiff, [{ class: "KEY", item: "go|go", sandbox: "go1.23.4", ci: "go1.27.4" }]);
+  });
+
+  it("keeps every per-protocol field of /v1/stats/branches, including each protocol's alert", () => {
+    // src/stats/queries.ts BranchProtocolStats: sccache wrote 200 and CI reused none; archive's 4 were reused.
+    const sccache = { sandboxWrites: 200, ciReads: 230, ciHits: 100, ciHitsOnSandboxObjects: 0, reuseAlert: true };
+    const archive = { sandboxWrites: 4, ciReads: 20, ciHits: 20, ciHitsOnSandboxObjects: 4, reuseAlert: false };
+    const { branches } = parseBranches({
+      reuseAlertMinWrites: 20,
+      branches: [
+        {
+          branch: "feat/mixed",
+          sandboxWrites: 204,
+          ciReads: 250,
+          ciHits: 120,
+          ciHitsOnSandboxObjects: 4,
+          reuseAlert: true,
+          byProtocol: { sccache, archive, go: { ...archive, reuseAlert: "true" } },
+        },
+      ],
+    });
+    assert.equal(branches[0]?.reuseAlert, true);
+    assert.equal(branches[0]?.ciHitsOnSandboxObjects, 4);
+    assert.deepEqual(branches[0]?.byProtocol?.sccache, sccache);
+    assert.deepEqual(branches[0]?.byProtocol?.archive, archive);
+    assert.equal(branches[0]?.byProtocol?.go?.reuseAlert, false, "only a real true raises a protocol's alert");
   });
 });
 
@@ -164,5 +189,17 @@ describe("parseStorage", () => {
 
   it("has no billed bytes when the Worker doesn't send them", () => {
     assert.equal(parseStorage({ repos: [] }).bucketBilledBytes, null);
+  });
+
+  it("keeps the answer's source on every repo: exact R2 snapshot, AE estimate, empty or unknown", () => {
+    const repo = { repoId: 1, repo: "a/b", totalBytes: 15, totalObjects: 3, main: { bytes: 10, objects: 2 }, rama: { bytes: 5, objects: 1, branches: 0 }, activeBranches: 0, byProtocol: {} };
+    for (const source of ["r2_snapshot", "ae_estimate"] as const) {
+      const storage = parseStorage({ generatedAt: "2026-12-09T00:00:00Z", source, bucketBilledBytes: null, pruned: { keys: 0, blobs: 0, bytes: 0 }, repos: [repo] });
+      assert.deepEqual(storage.repos.map((r) => [r.source, r.mainBytes, r.ramaBytes]), [[source, 10, 5]]);
+    }
+    assert.deepEqual(parseStorage({ source: "empty", repos: [] }).repos, []);
+    // A Worker that doesn't say where the numbers come from never gets them labelled exact.
+    assert.equal(parseStorage({ source: "guess", repos: [repo] }).repos[0]?.source, null);
+    assert.equal(parseStorage({ repos: [repo] }).repos[0]?.source, null);
   });
 });

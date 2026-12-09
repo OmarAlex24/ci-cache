@@ -2,12 +2,12 @@ import { ArrowLeft, ChevronDown, TriangleAlert } from "lucide-react";
 import { Fragment, useState } from "react";
 
 import { hitSplit } from "../../../server/metrics.ts";
-import type { BranchRow, Counters, RepoDetailResponse } from "../../../server/types.ts";
+import type { BranchProtocolReuse, BranchRow, Counters, RepoDetailResponse } from "../../../server/types.ts";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { formatBytes, formatCount, formatDuration, formatPct, splitRepo } from "@/lib/format";
+import { formatBytes, formatCount, formatDuration, formatList, formatPct, splitRepo } from "@/lib/format";
 import { protocolMeta } from "@/lib/protocols";
 import { cn } from "@/lib/utils";
-import { Delta, HitBar, HitLegend, Panel, ProtocolDot, ProtocolTags, SectionTitle } from "./common";
+import { Delta, EstimateBadge, HitBar, HitLegend, Panel, ProtocolDot, ProtocolTags, SectionTitle, STORAGE_ESTIMATE_HINT } from "./common";
 import { FingerprintDiff } from "./fingerprint-diff";
 import { SavingsChart } from "./savings-chart";
 
@@ -55,16 +55,41 @@ function SourceRow({ label, detail, counters }: { label: string; detail: string;
 
 function BranchStatus({ b, min }: { b: BranchRow; min: number | null }) {
   if (b.reuseAlert) {
+    const protocols = Object.entries(b.byProtocol ?? {})
+      .filter(([, r]) => r.reuseAlert)
+      .sort(([, x], [, y]) => y.sandboxWrites - x.sandboxWrites)
+      .map(([p]) => protocolMeta(p).label);
     return (
       <span className="inline-flex items-center gap-1 font-medium text-critical text-xs">
         <TriangleAlert aria-hidden className="size-3.5" />
-        No reuse
+        {/* Without per-protocol counts, the Worker's alert covers the whole branch. */}
+        {protocols.length > 0 ? `${formatList(protocols)} not reused` : "No reuse"}
       </span>
     );
   }
   if (b.sandboxWrites === 0) return <span className="text-muted-foreground text-xs">CI only</span>;
   if (min !== null && b.sandboxWrites < min) return <span className="text-muted-foreground text-xs">Too few writes</span>;
   return <span className="text-delta-up text-xs">Reused</span>;
+}
+
+/** What CI reused of the sandbox's objects, per protocol: one reused protocol never hides another. */
+function ProtocolReuse({ byProtocol }: { byProtocol: Record<string, BranchProtocolReuse> }) {
+  const rows = Object.entries(byProtocol)
+    .filter(([, r]) => r.sandboxWrites > 0)
+    .sort(([, x], [, y]) => Number(y.reuseAlert) - Number(x.reuseAlert) || y.sandboxWrites - x.sandboxWrites);
+  if (rows.length === 0) return null;
+  return (
+    <ul aria-label="Sandbox objects CI reused, per protocol" className="mb-3 flex flex-wrap gap-x-5 gap-y-1.5 text-xs">
+      {rows.map(([p, r]) => (
+        <li className={cn("inline-flex items-center gap-1.5 tabular-nums", r.reuseAlert ? "font-medium text-critical" : "text-muted-foreground")} key={p}>
+          <ProtocolDot protocol={p} />
+          <span className={cn(!r.reuseAlert && "text-foreground")}>{protocolMeta(p).label}</span>
+          CI reused {formatCount(Math.min(r.ciHitsOnSandboxObjects, r.sandboxWrites))} of {formatCount(r.sandboxWrites)} sandbox objects
+          {r.reuseAlert && <TriangleAlert aria-label="Reuse alert" className="size-3.5" />}
+        </li>
+      ))}
+    </ul>
+  );
 }
 
 function BranchTable({ branches, minWrites }: { branches: BranchRow[]; minWrites: number | null }) {
@@ -149,6 +174,7 @@ function BranchTable({ branches, minWrites }: { branches: BranchRow[]; minWrites
                     <TableCell className="whitespace-normal bg-background/30 p-3 sm:px-4" colSpan={7}>
                       {/* The table scrolls sideways on phones; the diff stays in view. */}
                       <div className="sticky left-3 max-w-[calc(100vw-3.5rem)] sm:max-w-none">
+                        {b.byProtocol && <ProtocolReuse byProtocol={b.byProtocol} />}
                         <FingerprintDiff diff={b.fingerprintDiff} />
                       </div>
                     </TableCell>
@@ -169,6 +195,9 @@ export function RepoDetail({ data, backHref }: { data: RepoDetailResponse; backH
   const stored = storage ? storage.mainBytes + storage.ramaBytes : null;
   const protocolNames = data.protocols.map((p) => p.protocol);
   const maxProtocolBytes = Math.max(1, ...Object.values(storage?.byProtocol ?? {}).map((p) => p.bytes));
+  // Only Turbo records the time a hit saves (x-artifact-duration).
+  const timed = data.totals.timeSavedMs > 0 || protocolNames.includes("turbo");
+  const estimate = storage?.source === "ae_estimate";
 
   return (
     <div className="flex flex-col gap-4">
@@ -187,22 +216,35 @@ export function RepoDetail({ data, backHref }: { data: RepoDetailResponse; backH
       </div>
 
       <section aria-label="Repository totals" className="grid grid-cols-2 gap-px overflow-hidden rounded-xl border bg-border lg:grid-cols-4">
-        <Stat label="Time saved" value={formatDuration(data.totals.timeSavedMs)}>
-          <Delta period={PERIOD[data.range]} value={data.delta.timeSavedMs} />
+        <Stat label="Time saved" value={timed ? formatDuration(data.totals.timeSavedMs) : "–"}>
+          {timed ? (
+            <Delta period={PERIOD[data.range]} value={data.delta.timeSavedMs} />
+          ) : (
+            <span className="block text-muted-foreground text-xs leading-snug">Only Turbo records it (x-artifact-duration)</span>
+          )}
         </Stat>
         <Stat label="Hit rate" value={formatPct(data.hit.rate)}>
           <HitBar hit={data.hit} />
         </Stat>
         <Stat label="Sandbox → CI reuse" value={formatPct(data.reuse.rate)}>
           <span className={cn("text-xs", data.reuse.alerts > 0 ? "font-medium text-critical" : "text-muted-foreground")}>
-            {data.reuse.alerts > 0 ? `${data.reuse.alerts} branch${data.reuse.alerts > 1 ? "es" : ""} reused nothing` : `${formatCount(data.reuse.sandboxWrites)} sandbox objects`}
+            {data.reuse.alerts > 0
+              ? `${data.reuse.alerts} branch${data.reuse.alerts > 1 ? "es" : ""} with a reuse alert`
+              : `${formatCount(data.reuse.sandboxWrites)} sandbox objects`}
           </span>
         </Stat>
         <Stat label="R2 storage" value={stored === null ? "–" : formatBytes(stored)}>
           {storage && stored !== null ? (
-            <span className="text-muted-foreground text-xs tabular-nums">
-              {formatPct(stored / ACTIONS_LIMIT, 0)} of a 10 GB Actions cache, kept out of it
-            </span>
+            estimate ? (
+              <span className="inline-flex items-center gap-1.5 text-muted-foreground text-xs">
+                <EstimateBadge source={storage.source} />
+                from bytes written, until the first R2 snapshot
+              </span>
+            ) : (
+              <span className="text-muted-foreground text-xs tabular-nums">
+                {formatPct(stored / ACTIONS_LIMIT, 0)} of a 10 GB Actions cache, kept out of it
+              </span>
+            )
           ) : (
             <span className="text-muted-foreground text-xs">{data.storageAvailable ? "No storage data yet" : "Needs a newer Worker"}</span>
           )}
@@ -212,7 +254,7 @@ export function RepoDetail({ data, backHref }: { data: RepoDetailResponse; backH
       <Panel className="flex flex-col gap-3 p-0 sm:p-0">
         <div className="px-4 pt-4 sm:px-5 sm:pt-5">
           <SectionTitle
-            hint={`Branch tier only. A reuse alert means the sandbox wrote at least ${data.reuseAlertMinWrites ?? "the minimum number of"} objects and the branch's CI hit none of them: something differs between the sandbox and CI.`}
+            hint={`Branch tier only. A reuse alert means the sandbox wrote at least ${data.reuseAlertMinWrites ?? "the minimum number of"} objects with one protocol and the branch's CI hit none of them, even if other protocols were reused: that protocol's cache keys differ between the sandbox and CI.`}
             title={`Branches · ${data.branches.length}`}
           />
         </div>
@@ -258,7 +300,11 @@ export function RepoDetail({ data, backHref }: { data: RepoDetailResponse; backH
                       <TableCell className="text-right text-sm tabular-nums">{formatCount(p.counters.writes)}</TableCell>
                       <TableCell className="text-right text-sm tabular-nums">{formatBytes(p.counters.bytesRead)}</TableCell>
                       <TableCell className="text-right text-sm tabular-nums">
-                        {p.counters.timeSavedMs > 0 ? formatDuration(p.counters.timeSavedMs) : <span className="text-muted-foreground">not reported</span>}
+                        {p.counters.timeSavedMs > 0 || p.protocol === "turbo" ? (
+                          formatDuration(p.counters.timeSavedMs)
+                        ) : (
+                          <span className="text-muted-foreground">Turbo only</span>
+                        )}
                       </TableCell>
                     </TableRow>
                   ))}
@@ -294,7 +340,18 @@ export function RepoDetail({ data, backHref }: { data: RepoDetailResponse; backH
             </div>
           </Panel>
           <Panel className="flex flex-1 flex-col gap-4">
-            <SectionTitle hint="Objects in R2 right now, from /v1/stats/storage. Branch prefixes expire after 7 days, main/ after 30." title="R2 storage" />
+            <SectionTitle
+              hint={
+                estimate
+                  ? STORAGE_ESTIMATE_HINT
+                  : storage?.source === "r2_snapshot"
+                    ? "Objects in R2, from the Worker's storage cron: an exact listing of the bucket, every 6 hours. Branch prefixes expire after 7 days, main/ after 30."
+                    : "Objects in R2, from /v1/stats/storage. Branch prefixes expire after 7 days, main/ after 30."
+              }
+              title="R2 storage"
+            >
+              <EstimateBadge source={storage?.source ?? null} />
+            </SectionTitle>
             {storage && stored !== null ? (
               <>
                 <div className="flex flex-col gap-2">
@@ -313,7 +370,8 @@ export function RepoDetail({ data, backHref }: { data: RepoDetailResponse; backH
                     <div>
                       <dt className="flex items-center gap-1.5 text-muted-foreground">
                         <span className="size-2 rounded-[2px] bg-hit-main" />
-                        ramas/ · {storage.activeBranches} branches
+                        {/* The AE estimate can't count branches. */}
+                        {estimate ? "ramas/" : `ramas/ · ${storage.activeBranches} branches`}
                       </dt>
                       <dd className="mt-1 font-medium text-sm tabular-nums">{formatBytes(storage.ramaBytes)}</dd>
                     </div>
@@ -336,7 +394,10 @@ export function RepoDetail({ data, backHref }: { data: RepoDetailResponse; backH
                     ))}
                 </ul>
                 <p className="mt-auto text-muted-foreground text-xs tabular-nums">
-                  {formatCount(storage.totalObjects)} objects. In GitHub's Actions cache this would use {formatPct(stored / ACTIONS_LIMIT, 0)} of the repo's 10 GB.
+                  {estimate
+                    ? `${formatCount(storage.totalObjects)} writes over main/'s 30 days and ramas/'s 7.`
+                    : `${formatCount(storage.totalObjects)} objects.`}{" "}
+                  In GitHub's Actions cache this would use {formatPct(stored / ACTIONS_LIMIT, 0)} of the repo's 10 GB.
                 </p>
               </>
             ) : (

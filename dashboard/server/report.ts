@@ -185,6 +185,10 @@ function alertsOf(branches: StoredBranch[], names: Map<number, string | null>): 
         branch: b.branch,
         sandboxWrites: b.sandboxWrites,
         ciReads: b.ciReads,
+        protocols: Object.entries(b.byProtocol ?? {})
+          .filter(([, r]) => r.reuseAlert)
+          .map(([protocol, r]) => ({ protocol, sandboxWrites: r.sandboxWrites }))
+          .sort((x, y) => y.sandboxWrites - x.sandboxWrites || protocolOrder(x.protocol, y.protocol)),
         firstKeyDiff: diff.find((d) => d.class === "KEY") ?? diff[0] ?? null,
       };
     });
@@ -212,7 +216,7 @@ export function buildOverview(db: DatabaseSync, range: Range, state: SyncState, 
       totals: repo.totals,
       hit: hitSplit(repo.totals),
       reuse,
-      storage: s ? { mainBytes: s.mainBytes, ramaBytes: s.ramaBytes } : null,
+      storage: s ? { mainBytes: s.mainBytes, ramaBytes: s.ramaBytes, source: s.source } : null,
       reuseAlerts: reuse.alerts,
     };
   });
@@ -225,7 +229,8 @@ export function buildOverview(db: DatabaseSync, range: Range, state: SyncState, 
     totals,
     hit: hitSplit(totals),
     reuse: reuseOf(branches),
-    costs: costsOf(totals, storageBytesOf(storage), range),
+    // One poll's storage rows share the answer's source.
+    costs: costsOf(totals, storageBytesOf(storage), storage[0]?.source ?? null, range),
     delta: deltaOf(window),
     trend: window.points,
     protocols: summarizeProtocols(repos, branches, storage),
@@ -266,6 +271,7 @@ export function buildRepoDetail(
     reuseAlertMinWrites,
     storage: storage
       ? {
+          source: storage.source,
           mainBytes: storage.mainBytes,
           ramaBytes: storage.ramaBytes,
           totalObjects: storage.totalObjects,

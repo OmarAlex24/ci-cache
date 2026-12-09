@@ -7,7 +7,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 
-import type { BranchRow, Counters, RepoStorage } from "./types.ts";
+import type { BranchRow, Counters, RepoStorage, StorageSource } from "./types.ts";
 
 export const ALL = "all";
 /** Ranges the poller stores: 1h feeds the hourly trend, 24h the daily trend. */
@@ -47,7 +47,8 @@ CREATE TABLE IF NOT EXISTS storage_snapshots (
   total_objects REAL NOT NULL DEFAULT 0,
   active_branches INTEGER NOT NULL DEFAULT 0,
   by_protocol_json TEXT NOT NULL DEFAULT '{}',
-  bucket_billed_bytes REAL
+  bucket_billed_bytes REAL,
+  source TEXT
 );
 CREATE INDEX IF NOT EXISTS storage_by_time ON storage_snapshots (captured_at);
 
@@ -82,6 +83,9 @@ export function openDatabase(file: string): DatabaseSync {
   const db = new DatabaseSync(file);
   db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;");
   db.exec(SCHEMA);
+  // Files from before storage_snapshots.source: CREATE TABLE IF NOT EXISTS doesn't add columns.
+  const storageColumns = db.prepare(`PRAGMA table_info(storage_snapshots)`).all() as { name: string }[];
+  if (!storageColumns.some((c) => c.name === "source")) db.exec(`ALTER TABLE storage_snapshots ADD COLUMN source TEXT`);
   return db;
 }
 
@@ -165,8 +169,8 @@ export function insertStorage(
 ): void {
   db.prepare(
     `INSERT INTO storage_snapshots (captured_at, repo_id, repo_name, main_bytes, rama_bytes, total_objects,
-       active_branches, by_protocol_json, bucket_billed_bytes)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       active_branches, by_protocol_json, bucket_billed_bytes, source)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     capturedAt,
     repo.repoId,
@@ -177,6 +181,7 @@ export function insertStorage(
     repo.activeBranches,
     JSON.stringify(repo.byProtocol),
     bucketBilledBytes,
+    repo.source,
   );
 }
 
@@ -401,10 +406,12 @@ export function latestStorage(db: DatabaseSync): StoredStorage[] {
     active_branches: number;
     by_protocol_json: string;
     bucket_billed_bytes: number | null;
+    source: StorageSource | null;
   }>(db, `SELECT * FROM storage_snapshots WHERE captured_at = (SELECT MAX(captured_at) FROM storage_snapshots)`);
   return rows.map((r) => ({
     repoId: r.repo_id,
     repoName: r.repo_name,
+    source: r.source,
     mainBytes: r.main_bytes,
     ramaBytes: r.rama_bytes,
     totalObjects: r.total_objects,

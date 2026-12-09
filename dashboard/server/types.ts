@@ -33,9 +33,14 @@ export interface FingerprintDiffEntry {
   ci: string;
 }
 
+/** One protocol on one branch, as /v1/stats/branches reports it. */
 export interface BranchProtocolReuse {
   sandboxWrites: number;
+  ciReads: number;
+  ciHits: number;
   ciHitsOnSandboxObjects: number;
+  /** This protocol's sandbox wrote at least reuseAlertMinWrites objects and CI hit none of them. */
+  reuseAlert: boolean;
 }
 
 export interface BranchRow {
@@ -56,7 +61,15 @@ export interface StorageProtocol {
   objects: number;
 }
 
+/**
+ * Where /v1/stats/storage's numbers come from: the storage cron's exact R2 listing, or, until
+ * its first run, Analytics Engine write bytes (main/ 30 days, ramas/ 7 days). Null when the
+ * Worker didn't say.
+ */
+export type StorageSource = "r2_snapshot" | "ae_estimate" | "empty";
+
 export interface RepoStorage {
+  source: StorageSource | null;
   mainBytes: number;
   ramaBytes: number;
   totalObjects: number;
@@ -88,6 +101,7 @@ export interface Costs {
   /** What serving bytesServed from S3 to the internet would cost per month ($0.09/GB). */
   s3EgressMonthlyUsd: number;
   storageBytes: number | null;
+  storageSource: StorageSource | null;
   /** R2 storage past the free 10 GB plus operations past the free tier, per month. */
   r2MonthlyUsd: number | null;
 }
@@ -118,7 +132,7 @@ export interface RepoSummary {
   totals: Counters;
   hit: HitSplit;
   reuse: Reuse;
-  storage: { mainBytes: number; ramaBytes: number } | null;
+  storage: { mainBytes: number; ramaBytes: number; source: StorageSource | null } | null;
   reuseAlerts: number;
 }
 
@@ -149,6 +163,11 @@ export interface Alert {
   branch: string;
   sandboxWrites: number;
   ciReads: number;
+  /**
+   * The protocols whose sandbox objects CI never hit, most writes first. Empty on Workers
+   * without a per-protocol breakdown, whose alert means CI hit none of the branch's objects.
+   */
+  protocols: { protocol: Protocol; sandboxWrites: number }[];
   firstKeyDiff: FingerprintDiffEntry | null;
 }
 

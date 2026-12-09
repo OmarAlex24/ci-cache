@@ -3,8 +3,9 @@ import type { ReactNode } from "react";
 
 import type { Alert, Costs, Delta as DeltaValues, FingerprintDiffEntry, HitSplit, Range, Reuse } from "../../../server/types.ts";
 import { Button } from "@/components/ui/button";
-import { formatBytes, formatCount, formatDuration, formatPct, formatUsd, splitDiffItem, splitRepo } from "@/lib/format";
-import { Delta, Hint, HitBar, HitLegend } from "./common";
+import { formatBytes, formatCount, formatDuration, formatList, formatPct, formatUsd, splitDiffItem, splitRepo } from "@/lib/format";
+import { protocolMeta } from "@/lib/protocols";
+import { Delta, EstimateBadge, Hint, HitBar, HitLegend, STORAGE_ESTIMATE_HINT } from "./common";
 
 const PERIOD: Record<Range, string> = { "24h": "24h", "7d": "7 days", "30d": "30 days" };
 
@@ -38,10 +39,13 @@ export function KpiStrip(props: {
       className="grid grid-cols-1 gap-px overflow-hidden rounded-xl border bg-border sm:grid-cols-2 lg:grid-cols-4"
     >
       <Kpi
-        hint="Task time skipped on cache hits, as reported by the tools (Turbo's task duration, Go and archive restores). sccache hits don't report a duration, so Rust savings show in the hit rate only."
+        hint="The task time Turbo recorded for each artifact (x-artifact-duration), added up over every Turbo hit. sccache, Go and archive requests carry no duration, so the Worker records none for them: their savings show in the hit rate and in data served."
         label="Time saved"
         value={formatDuration(props.timeSavedMs)}
       >
+        <span className="text-muted-foreground text-xs leading-snug">
+          Turbo's x-artifact-duration. sccache, Go and archives count in hit rate and data served.
+        </span>
         <Delta period={period} value={delta.timeSavedMs} />
       </Kpi>
 
@@ -55,7 +59,7 @@ export function KpiStrip(props: {
       </Kpi>
 
       <Kpi
-        hint="Of the objects agents' sandboxes wrote on a branch, the share that the branch's PR CI then hit. An alert means a sandbox wrote and CI reused none of it."
+        hint="Of the objects agents' sandboxes wrote on a branch, the share that the branch's PR CI then hit. An alert means CI reused none of what the sandbox wrote with one protocol, even if other protocols were reused."
         label="Sandbox → CI reuse"
         value={formatPct(reuse.rate)}
       >
@@ -67,7 +71,7 @@ export function KpiStrip(props: {
         {reuse.alerts > 0 ? (
           <span className="inline-flex items-center gap-1.5 font-medium text-critical text-xs">
             <TriangleAlert aria-hidden className="size-3.5" />
-            {reuse.alerts === 1 ? "1 branch reused nothing" : `${reuse.alerts} branches reused nothing`}
+            {reuse.alerts === 1 ? "1 branch with a reuse alert" : `${reuse.alerts} branches with reuse alerts`}
           </span>
         ) : (
           <span className="text-muted-foreground text-xs">No reuse alerts</span>
@@ -78,16 +82,18 @@ export function KpiStrip(props: {
         hint={
           <>
             Bytes served on hits. R2 has no egress fee: the comparison is what the same bytes would cost leaving S3 ($0.09/GB), projected to a month. The R2 estimate is storage past the free 10 GB at $0.015/GB-month plus operations past the free tier.
+            {costs.storageSource === "ae_estimate" && ` R2 storage: ${STORAGE_ESTIMATE_HINT}`}
           </>
         }
         label="Data served"
         value={formatBytes(costs.bytesServed)}
       >
-        <span className="text-xs tabular-nums">
+        <span className="inline-flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs tabular-nums">
           {costs.storageBytes !== null ? (
             <>
               <span className="text-foreground">{formatBytes(costs.storageBytes)} in R2</span>
-              <span className="text-muted-foreground"> · ~{formatUsd(costs.r2MonthlyUsd)}/mo</span>
+              <EstimateBadge source={costs.storageSource} />
+              <span className="text-muted-foreground">· ~{formatUsd(costs.r2MonthlyUsd)}/mo</span>
             </>
           ) : (
             <span className="text-muted-foreground">{props.storageAvailable ? "R2 storage: no data yet" : "R2 storage needs a newer Worker"}</span>
@@ -129,7 +135,10 @@ export function AlertStrip({ alerts, hrefFor }: { alerts: Alert[]; hrefFor: (ale
             {name} <span className="font-mono font-normal text-muted-foreground text-xs">{first.branch}</span>
           </span>
           <span className="text-muted-foreground text-sm">
-            CI hit none of the {formatCount(first.sandboxWrites)} objects the sandbox wrote
+            {first.protocols.length > 0
+              ? `CI reused none of the ${formatList(first.protocols.map((p) => `${formatCount(p.sandboxWrites)} ${protocolMeta(p.protocol).label}`))} objects the sandbox wrote`
+              : // A Worker without per-protocol counts alerts only when the whole branch went unused.
+                `CI hit none of the ${formatCount(first.sandboxWrites)} objects the sandbox wrote`}
           </span>
           {first.firstKeyDiff && <DiffInline entry={first.firstKeyDiff} />}
         </div>

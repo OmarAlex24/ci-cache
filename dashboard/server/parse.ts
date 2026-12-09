@@ -15,6 +15,7 @@ import {
   type Protocol,
   type RepoStorage,
   type StorageProtocol,
+  type StorageSource,
   type Tier,
 } from "./types.ts";
 
@@ -153,7 +154,16 @@ function parseBranchProtocols(value: unknown): Record<Protocol, BranchProtocolRe
   return Object.fromEntries(
     entries.map(([p, v]) => {
       const o = isObj(v) ? v : {};
-      return [p, { sandboxWrites: num(o.sandboxWrites), ciHitsOnSandboxObjects: num(o.ciHitsOnSandboxObjects) }];
+      return [
+        p,
+        {
+          sandboxWrites: num(o.sandboxWrites),
+          ciReads: num(o.ciReads),
+          ciHits: num(o.ciHits),
+          ciHitsOnSandboxObjects: num(o.ciHitsOnSandboxObjects),
+          reuseAlert: o.reuseAlert === true,
+        },
+      ];
     }),
   );
 }
@@ -203,13 +213,17 @@ export interface NormalizedStorage {
   repos: (RepoStorage & { repoId: number; repo: string | null })[];
 }
 
+const STORAGE_SOURCES: readonly StorageSource[] = ["r2_snapshot", "ae_estimate", "empty"];
+
 /**
  * GET /v1/stats/storage. Per repo it reads `mainBytes`/`ramaBytes` or nested
- * `main: { bytes, objects }` / `rama: { bytes, objects }`, plus `byProtocol`.
+ * `main: { bytes, objects }` / `rama: { bytes, objects }`, plus `byProtocol`. The answer's
+ * `source` is copied onto every repo, so it stays with the numbers it describes.
  */
 export function parseStorage(body: unknown): NormalizedStorage {
   const root = isObj(body) ? body : {};
   const list = Array.isArray(root.repos) ? root.repos : [];
+  const source = STORAGE_SOURCES.find((s) => s === root.source) ?? null;
   const repos: NormalizedStorage["repos"] = [];
   for (const item of list) {
     if (!isObj(item)) continue;
@@ -220,6 +234,7 @@ export function parseStorage(body: unknown): NormalizedStorage {
     repos.push({
       repoId,
       repo: str(item.repo),
+      source,
       mainBytes: num(item.mainBytes ?? main.bytes),
       ramaBytes: num(item.ramaBytes ?? rama.bytes),
       totalObjects: num(item.totalObjects ?? item.objects ?? num(main.objects) + num(rama.objects)),

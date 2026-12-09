@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 
-import { insertSnapshot, latestSnapshots, openDatabase, prune, trendRows } from "./db.ts";
+import { insertSnapshot, insertStorage, latestSnapshots, latestStorage, openDatabase, prune, trendRows } from "./db.ts";
 import { emptyCounters } from "./parse.ts";
 
 const HOUR = 3_600_000;
@@ -35,6 +39,22 @@ describe("schema", () => {
     const db = openDatabase(":memory:");
     db.exec("CREATE TABLE IF NOT EXISTS snapshots (id INTEGER PRIMARY KEY)");
     assert.equal(tables(db).length, 4);
+  });
+
+  it("adds storage_snapshots.source to a file created before it existed", () => {
+    const file = join(mkdtempSync(join(tmpdir(), "ci-cache-dashboard-")), "old.sqlite");
+    const old = new DatabaseSync(file);
+    old.exec(`CREATE TABLE storage_snapshots (id INTEGER PRIMARY KEY, captured_at INTEGER NOT NULL, repo_id INTEGER NOT NULL, repo_name TEXT,
+      main_bytes REAL NOT NULL DEFAULT 0, rama_bytes REAL NOT NULL DEFAULT 0, total_objects REAL NOT NULL DEFAULT 0,
+      active_branches INTEGER NOT NULL DEFAULT 0, by_protocol_json TEXT NOT NULL DEFAULT '{}', bucket_billed_bytes REAL)`);
+    old.close();
+    const db = openDatabase(file);
+    assert.ok(columns(db, "storage_snapshots").includes("source"));
+    const repo = { repoId: 1, repo: "a/b", source: "ae_estimate" as const, mainBytes: 5, ramaBytes: 1, totalObjects: 2, activeBranches: 0, byProtocol: {} };
+    insertStorage(db, 1000, repo, null);
+    assert.equal(latestStorage(db)[0]?.source, "ae_estimate");
+    db.close();
+    assert.ok(columns(openDatabase(file), "storage_snapshots").includes("source"), "reopening is a no-op");
   });
 });
 

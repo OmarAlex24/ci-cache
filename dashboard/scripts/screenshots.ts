@@ -158,7 +158,7 @@ async function demoFlows(browser: Browser) {
     const dialog = page.getByRole("dialog", { name: "Setup agent prompt" });
     await dialog.waitFor();
     await dialog.getByRole("checkbox", { name: /Go/u }).click();
-    await dialog.getByText(/Pin the Go toolchain/u).waitFor();
+    await dialog.getByText(/gocache: true/u).waitFor();
     await dialog.getByRole("checkbox", { name: /Large archives/u }).click();
     await page.waitForTimeout(400);
     await page.screenshot({ path: resolve(docs, "setup-prompt.png") });

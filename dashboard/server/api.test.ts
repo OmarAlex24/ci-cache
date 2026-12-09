@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import { createApp } from "./api.ts";
-import { openDatabase } from "./db.ts";
+import { latestBranches, openDatabase } from "./db.ts";
 import { DEMO_REPOS, seedDemo, touchDemo } from "./demo.ts";
 import { pollOnce } from "./poller.ts";
 import { fakeWorker, SECRET_KEY, SECRET_URL } from "./testing.ts";
@@ -57,6 +57,47 @@ describe("demo mode", () => {
     assert.equal(body.reuseAlertMinWrites, 20);
   });
 
+  it("names the protocol behind the demo's alert: Go is never reused, the archives are", async () => {
+    const app = demoApp();
+    const overview = (await (await app.request("/api/overview?range=7d")).json()) as OverviewResponse;
+    assert.deepEqual(overview.alerts[0]?.protocols.map((p) => p.protocol), ["go"]);
+    const atlas = DEMO_REPOS.find((r) => r.repo.endsWith("/atlas"))!;
+    const detail = (await (await app.request(`/api/repos/${atlas.repoId}?range=7d`)).json()) as RepoDetailResponse;
+    const alert = detail.branches.find((b) => b.reuseAlert);
+    assert.equal(alert?.byProtocol?.go?.reuseAlert, true);
+    assert.equal(alert?.byProtocol?.go?.ciHitsOnSandboxObjects, 0);
+    assert.equal(alert?.byProtocol?.archive?.reuseAlert, false);
+    assert.ok((alert?.byProtocol?.archive?.ciHitsOnSandboxObjects ?? 0) > 0);
+    // src/fingerprint/diff.ts classes GOFLAGS as KEY when GOCACHEPROG is active in CI.
+    assert.equal(alert?.fingerprintDiff?.find((d) => d.item === "go|GOFLAGS")?.class, "KEY");
+  });
+
+  it("keeps the demo's branch rows shaped like the Worker's", () => {
+    const db = openDatabase(":memory:");
+    seedDemo(db);
+    for (const range of ["24h", "7d", "30d"] as const) {
+      for (const b of latestBranches(db, range)) {
+        const rows = Object.values(b.byProtocol ?? {});
+        for (const key of ["sandboxWrites", "ciReads", "ciHits", "ciHitsOnSandboxObjects"] as const) {
+          assert.equal(b[key], rows.reduce((sum, r) => sum + r[key], 0), `${range} ${b.branch} ${key} is the sum over protocols`);
+        }
+        assert.equal(b.reuseAlert, rows.some((r) => r.reuseAlert), `${range} ${b.branch} alerts when a protocol does`);
+        for (const r of rows) assert.ok(r.ciHitsOnSandboxObjects <= r.ciHits && r.ciHits <= r.ciReads, `${range} ${b.branch}`);
+      }
+    }
+  });
+
+  it("reports time saved for Turbo only, like the Worker", async () => {
+    const overview = (await (await demoApp().request("/api/overview?range=30d")).json()) as OverviewResponse;
+    for (const p of overview.protocols) {
+      if (p.protocol === "turbo") assert.ok(p.counters.timeSavedMs > 0, "turbo reports x-artifact-duration");
+      else assert.equal(p.counters.timeSavedMs, 0, `${p.protocol} records no duration`);
+    }
+    for (const point of overview.trend) {
+      for (const [p, v] of Object.entries(point.byProtocol)) if (p !== "turbo") assert.equal(v.timeSavedMs, 0);
+    }
+  });
+
   it("answers 400 for a bad range or id and 404 for an unknown repo", async () => {
     const app = demoApp();
     assert.equal((await app.request("/api/overview?range=90d")).status, 400);
@@ -102,6 +143,23 @@ describe("live mode", () => {
       assert.ok(!body.includes("rk_"), "no rk_ prefix at all");
       assert.ok(!body.includes("secret-host"), "no Worker host");
     }
+  });
+
+  it("serves per-protocol alerts and an AE storage estimate as such", async () => {
+    const db = openDatabase(":memory:");
+    const sync = () => pollOnce({ db, baseUrl: SECRET_URL, statsKey: SECRET_KEY, fetch: fakeWorker({ storageSource: "ae_estimate" }).fetch });
+    await sync();
+    const app = createApp({ db, mode: "live", configured: true, pollIntervalSeconds: 300, sync });
+
+    const overview = (await (await app.request("/api/overview?range=7d")).json()) as OverviewResponse;
+    assert.equal(overview.costs.storageSource, "ae_estimate");
+    assert.deepEqual(overview.alerts.find((a) => a.repoId === 11)?.protocols, [{ protocol: "sccache", sandboxWrites: 200 }]);
+
+    const detail = (await (await app.request("/api/repos/11?range=7d")).json()) as RepoDetailResponse;
+    assert.equal(detail.storage?.source, "ae_estimate");
+    const alert = detail.branches.find((b) => b.reuseAlert);
+    assert.equal(alert?.byProtocol?.sccache?.reuseAlert, true);
+    assert.equal(alert?.byProtocol?.archive?.reuseAlert, false);
   });
 
   it("reports an empty database and a failed poll without crashing", async () => {

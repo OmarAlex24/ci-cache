@@ -1,7 +1,7 @@
 // Pure arithmetic over counters: hit splits, sandbox reuse, and the cost estimates shown in
 // the KPI strip. Prices are list prices (2026) and stated here so they're easy to audit.
 
-import type { BranchRow, Costs, Counters, HitSplit, Range, Reuse } from "./types.ts";
+import type { BranchRow, Costs, Counters, HitSplit, Range, Reuse, StorageSource } from "./types.ts";
 import { emptyCounters } from "./parse.ts";
 
 export const GB = 1e9;
@@ -90,11 +90,12 @@ export function r2MonthlyUsd(storageBytes: number, totals: Counters, range: Rang
   return storage + writes * R2_CLASS_A_USD_PER_M + reads * R2_CLASS_B_USD_PER_M;
 }
 
-export function costsOf(totals: Counters, storageBytes: number | null, range: Range): Costs {
+export function costsOf(totals: Counters, storageBytes: number | null, storageSource: StorageSource | null, range: Range): Costs {
   return {
     bytesServed: totals.bytesRead,
     s3EgressMonthlyUsd: s3EgressMonthlyUsd(totals.bytesRead, range),
     storageBytes,
+    storageSource: storageBytes === null ? null : storageSource,
     r2MonthlyUsd: storageBytes === null ? null : r2MonthlyUsd(storageBytes, totals, range),
   };
 }

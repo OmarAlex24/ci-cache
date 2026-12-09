@@ -47,11 +47,51 @@ describe("pollOnce", () => {
     const overview = buildOverview(db, "7d", state);
     assert.deepEqual(overview.protocols.map((p) => p.protocol), ["turbo", "sccache", "go", "archive"]);
     assert.equal(overview.costs.storageBytes, 12e9);
-    assert.deepEqual(overview.alerts.map((a) => [a.repo, a.branch, a.firstKeyDiff?.ci]), [
-      ["acme/widgets", "feat/alert", "go1.27.4"],
-      [null, "feat/alert", "go1.27.4"],
+    assert.deepEqual(overview.alerts.map((a) => [a.repo, a.branch, a.firstKeyDiff?.item]), [
+      ["acme/widgets", "feat/alert", "env|RUSTFLAGS"],
+      [null, "feat/alert", "env|RUSTFLAGS"],
     ]);
-    assert.equal(overview.protocols.find((p) => p.protocol === "go")?.reuse, 0);
+    assert.equal(overview.protocols.find((p) => p.protocol === "sccache")?.reuse, 0);
+    assert.equal(overview.protocols.find((p) => p.protocol === "archive")?.reuse, 1);
+  });
+
+  it("keeps each protocol's reuse alert, so a reused archive can't hide unreused sccache objects", async () => {
+    const db = openDatabase(":memory:");
+    await pollOnce({ db, baseUrl: SECRET_URL, statsKey: SECRET_KEY, fetch: fakeWorker().fetch });
+
+    const stored = latestBranches(db, "7d", 11).find((b) => b.branch === "feat/alert");
+    assert.equal(stored?.reuseAlert, true);
+    assert.equal(stored?.ciHitsOnSandboxObjects, 4, "the branch as a whole did reuse something");
+    assert.deepEqual(stored?.byProtocol?.sccache, { sandboxWrites: 200, ciReads: 230, ciHits: 100, ciHitsOnSandboxObjects: 0, reuseAlert: true });
+    assert.deepEqual(stored?.byProtocol?.archive, { sandboxWrites: 4, ciReads: 20, ciHits: 20, ciHitsOnSandboxObjects: 4, reuseAlert: false });
+
+    // The alert names the protocol that CI never reused, not the whole branch.
+    const alert = buildOverview(db, "7d", state).alerts.find((a) => a.repoId === 11);
+    assert.deepEqual(alert?.protocols, [{ protocol: "sccache", sandboxWrites: 200 }]);
+    assert.equal(alert?.sandboxWrites, 204);
+  });
+
+  it("names no protocol for a legacy Worker's alert, which covers the whole branch", async () => {
+    const db = openDatabase(":memory:");
+    await pollOnce({ db, baseUrl: SECRET_URL, statsKey: SECRET_KEY, fetch: fakeWorker({ legacy: true }).fetch });
+    const alert = buildOverview(db, "7d", state).alerts.find((a) => a.repoId === 11);
+    assert.equal(alert?.branch, "feat/alert");
+    assert.deepEqual(alert?.protocols, []);
+  });
+
+  it("keeps whether storage is the exact R2 snapshot or the Analytics Engine estimate", async () => {
+    for (const source of ["r2_snapshot", "ae_estimate"] as const) {
+      const db = openDatabase(":memory:");
+      await pollOnce({ db, baseUrl: SECRET_URL, statsKey: SECRET_KEY, fetch: fakeWorker({ storageSource: source }).fetch });
+      assert.deepEqual(latestStorage(db).map((s) => [s.repoId, s.source, s.mainBytes]), [
+        [11, source, 8e9],
+        [22, source, 1e9],
+      ]);
+      const overview = buildOverview(db, "7d", state);
+      assert.equal(overview.costs.storageSource, source);
+      assert.equal(overview.costs.storageBytes, 12e9);
+      assert.deepEqual(overview.repos.map((r) => r.storage?.source), [source, source]);
+    }
   });
 
   it("records a rejected key without the URL or the key", async () => {

@@ -103,8 +103,13 @@ snapshots keep one poll per hour for 48 h; `24h` snapshots keep one poll per day
   two prefixes, so the reads are a floor.
 - *Actions cache*: the R2 bytes as a share of GitHub's 10 GB per-repository cache limit,
   which ci-cache keeps free.
-- *Time saved* is what the tools report on hits. sccache reports no duration, so Rust savings
-  show in the hit rate, not in time.
+- *Time saved* is Turbo's only: the Worker stores each artifact's `x-artifact-duration` and
+  adds it up on hits. sccache, Go and archive requests carry no duration, so their savings
+  show in the hit rate and in data served, not in time.
+- *R2 storage* is exact when `/v1/stats/storage` answers `source: "r2_snapshot"` (the
+  Worker's 6-hourly storage cron). Before the cron's first run it answers `"ae_estimate"`:
+  Analytics Engine write bytes over each tier's lifecycle window, shown with an *Estimate*
+  badge.
 
 ## Older and newer Workers
 
@@ -115,14 +120,17 @@ The parser ([`server/parse.ts`](server/parse.ts)) takes every field as optional:
 | `byProtocol` with only `turbo` and `sccache` (current `main`) | Shows the protocols that exist. `go`, `archive` and any future protocol appear when reported. |
 | `/v1/stats/storage` answers 404 | Not an error: storage panels say they need a newer Worker. |
 | No `fingerprintDiff` on branches | The alert row explains how to diff by hand with `scripts/fingerprint-diff.sh`. |
-| No per-branch `byProtocol` | Per-protocol reuse shows `–`. |
+| No per-branch `byProtocol` | Per-protocol reuse shows `–`, and an alert says CI hit none of the branch's objects, which is what that Worker's alert means. |
 
-Newer fields, as read: per branch `byProtocol: { <protocol>: { sandboxWrites,
-ciHitsOnSandboxObjects } }` and `fingerprintDiff`. The diff can be `fingerprint-diff.sh`'s
+Newer fields, as read: per branch `byProtocol: { <protocol>: { sandboxWrites, ciReads,
+ciHits, ciHitsOnSandboxObjects, reuseAlert } }` and `fingerprintDiff`. Alerts are per
+protocol: a branch whose archives were reused but whose sccache objects weren't names
+sccache. The diff can be `fingerprint-diff.sh`'s
 `FP_FORMAT=tsv` lines (`class⇥item⇥sandbox⇥ci`), `{ class, item, sandbox, ci }` objects, or
-`item: sandbox=… ci=…` strings. `/v1/stats/storage` is read as `{ bucketBilledBytes, repos:
-[{ repoId, repo, mainBytes, ramaBytes, totalObjects, activeBranches, byProtocol: { <p>: {
-bytes, objects } } }] }`, with nested `main`/`rama` `{ bytes, objects }` also accepted.
+`item: sandbox=… ci=…` strings. `/v1/stats/storage` is read as `{ source, bucketBilledBytes, repos: [{ repoId, repo,
+totalObjects, main: { bytes, objects }, rama: { bytes, objects, branches }, activeBranches,
+byProtocol: { <p>: { bytes, objects } } }] }`, with flat `mainBytes`/`ramaBytes` also
+accepted. The `source` is stored with each repo's row.
 
 ## Security
 
