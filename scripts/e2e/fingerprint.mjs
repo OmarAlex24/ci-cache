@@ -103,6 +103,7 @@ try {
   check(text.includes("RUSTFLAGS=-D warnings") && text.includes(`checkout:     `), "it holds the sandbox's RUSTFLAGS and checkout");
   check(!text.includes(key) && !text.includes(sb.exports.TURBO_TOKEN), "it holds neither the sandbox key nor the session token");
   check(!/TURBO_TOKEN|SCCACHE_WEBDAV_TOKEN/.test(text), "no *_TOKEN variable at all");
+  check(!/SCCACHE_WEBDAV_ENDPOINT|TURBO_API|CI_CACHE_URL|CI_CACHE_GO_URL/.test(text) && !text.includes(worker.url), "no endpoint URL variable or Worker URL in uploaded fingerprint");
 
   console.log("2. CI with another RUSTFLAGS");
   let r = await ci({ name: "mismatch", rustflags: "-C debuginfo=0", exports: sb.exports });

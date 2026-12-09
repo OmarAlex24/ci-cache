@@ -68,17 +68,23 @@ RUSTC_WRAPPER=sccache
 GOCACHEPROG=/opt/ci-cache-go
 RUSTFLAGS=${rustflags}
 NODE_OPTIONS=--url=https://user:password@example.com
+SCCACHE_WEBDAV_ENDPOINT=https://private-worker.example.workers.dev/dav
+TURBO_API=https://private-worker.example.workers.dev
+CI_CACHE_GO_URL=https://private-worker.example.workers.dev
 AWS_SECRET_SHOULD_NEVER_APPEAR=hidden
 `;
 }
 
 describe("server-side fingerprint diff", () => {
   it("classifies stack-scoped KEY lines and redacts secrets", () => {
-    const diff = diffFingerprints(fingerprint("-D warnings"), fingerprint("-C debuginfo=0").replace("example.com", "other.example"));
+    const diff = diffFingerprints(
+      fingerprint("-D warnings"),
+      fingerprint("-C debuginfo=0").replace("example.com", "other.example").replaceAll("private-worker", "other-worker"),
+    );
     const rustflags = diff.filter((entry) => entry.item.endsWith("|RUSTFLAGS"));
     expect(rustflags.length).toBeGreaterThan(0);
     expect(rustflags.every((entry) => entry.class === "KEY")).toBe(true);
-    expect(JSON.stringify(diff)).not.toMatch(/password|AWS_SECRET|hidden/);
+    expect(JSON.stringify(diff)).not.toMatch(/password|AWS_SECRET|hidden|private-worker|other-worker|SCCACHE_WEBDAV_ENDPOINT|TURBO_API|CI_CACHE_GO_URL/);
     expect(JSON.stringify(diff)).toContain("://<redacted>@");
   });
 
