@@ -33,6 +33,12 @@
     "SESSION_TTL_SECONDS": "21600",
     // Per-object cap on PUT (100 MB, a Worker's request body limit).
     "MAX_ARTIFACT_BYTES": "104857600",
+    // Archive cache object cap (4 GiB). Multipart uploads bypass the one-request body cap.
+    "MAX_ARCHIVE_BYTES": "4294967296",
+    // Archive multipart part size (32 MiB; R2 requires non-final parts to be at least 5 MiB).
+    "ARCHIVE_PART_BYTES": "33554432",
+    // Archives at most this size use one PUT (32 MiB), clamped to MAX_ARTIFACT_BYTES.
+    "ARCHIVE_SINGLE_MAX_BYTES": "33554432",
     "METRICS_DATASET": "ci_cache",
     // /v1/stats/branches flags reuseAlert if the sandbox wrote at least this many and CI hit none.
     "REUSE_ALERT_MIN_WRITES": "20",

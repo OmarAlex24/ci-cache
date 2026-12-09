@@ -50,9 +50,20 @@ try {
     const installed = join(r.home, ".ci-cache", f);
     check(readFileSync(installed, "utf8") === readFileSync(join(ROOT, "scripts", f), "utf8") && (statSync(installed).mode & 0o111) !== 0, `~/.ci-cache/${f} is the repo's file, executable`);
   }
+  const cli = join(r.home, ".ci-cache", "scripts", "ci-cache-archive.mjs");
+  check(readFileSync(cli, "utf8") === readFileSync(join(ROOT, "scripts", "ci-cache-archive.mjs"), "utf8"), "~/.ci-cache/scripts/ci-cache-archive.mjs is the repo's file");
+  for (const lib of ["action", "client", "format", "roots", "transfer"]) {
+    check(
+      readFileSync(join(r.home, ".ci-cache", "cache", "lib", `${lib}.mjs`), "utf8") === readFileSync(join(ROOT, "cache", "lib", `${lib}.mjs`), "utf8"),
+      `archive library ${lib}.mjs is installed and SHA-256 verified`,
+    );
+  }
+  check(existsSync(join(r.home, ".ci-cache", "ci-cache-archive.mjs")), "the stable ~/.ci-cache/ci-cache-archive.mjs entry exists");
+  const help = await run(process.execPath, [join(r.home, ".ci-cache", "ci-cache-archive.mjs"), "--help"], { env: { PATH: process.env.PATH, HOME: r.home } });
+  check(help.code === 0 && help.stderr.includes("restore|save"), "the installed archive CLI runs");
   check(!existsSync(join(r.home, ".ci-cache", "install-sccache.sh")), "no sccache installer without --rust");
   check(r.out.includes("bash ") && r.out.includes("ci-cache-env.sh && source ~/.ci-cache.env"), "prints the next step");
-  check(seen.includes(`/${REF}/scripts/ci-cache-env.sh`), "downloaded from <base>/<ref>/<path>");
+  check(seen.includes(`/${REF}/scripts/ci-cache-env.sh`) && seen.includes(`/${REF}/cache/lib/transfer.mjs`), "downloaded from <base>/<ref>/<path>");
 
   console.log("2. a tampered file installs nothing");
   tamper = "scripts/cache-fingerprint.sh";

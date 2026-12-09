@@ -9,6 +9,12 @@ export interface Config {
   sessionTtlSeconds: number;
   /** Per-object cap on PUT. 100 MB = a Worker's request body limit (Free/Pro plans). */
   maxArtifactBytes: number;
+  /** Archive cache object cap (multipart makes objects larger than one Worker request). */
+  maxArchiveBytes: number;
+  /** Archive multipart part size before clamping to maxArtifactBytes. */
+  archivePartBytes: number;
+  /** Archive single-request threshold before clamping to maxArtifactBytes. */
+  archiveSingleMaxBytes: number;
   metricsDataset: string;
   reuseAlertMinWrites: number;
 }
@@ -17,6 +23,9 @@ const DEFAULT_MAIN_WRITE_EVENTS = "push";
 const DEFAULT_MAIN_REFS = "refs/heads/main,refs/heads/master";
 const DEFAULT_SESSION_TTL_SECONDS = 6 * 60 * 60;
 const DEFAULT_MAX_ARTIFACT_BYTES = 100 * 1024 * 1024;
+const DEFAULT_MAX_ARCHIVE_BYTES = 4 * 1024 * 1024 * 1024;
+const DEFAULT_ARCHIVE_PART_BYTES = 32 * 1024 * 1024;
+const DEFAULT_ARCHIVE_SINGLE_MAX_BYTES = 32 * 1024 * 1024;
 const DEFAULT_METRICS_DATASET = "ci_cache";
 const DEFAULT_REUSE_ALERT_MIN_WRITES = 20;
 const DATASET = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/u;
@@ -57,6 +66,9 @@ export function readConfig(env: Env): Config {
     mainRefs: list(env.MAIN_REFS, DEFAULT_MAIN_REFS),
     sessionTtlSeconds: positiveInt(env.SESSION_TTL_SECONDS, DEFAULT_SESSION_TTL_SECONDS),
     maxArtifactBytes: positiveInt(env.MAX_ARTIFACT_BYTES, DEFAULT_MAX_ARTIFACT_BYTES),
+    maxArchiveBytes: positiveInt(env.MAX_ARCHIVE_BYTES, DEFAULT_MAX_ARCHIVE_BYTES),
+    archivePartBytes: positiveInt(env.ARCHIVE_PART_BYTES, DEFAULT_ARCHIVE_PART_BYTES),
+    archiveSingleMaxBytes: positiveInt(env.ARCHIVE_SINGLE_MAX_BYTES, DEFAULT_ARCHIVE_SINGLE_MAX_BYTES),
     metricsDataset: dataset(env.METRICS_DATASET),
     reuseAlertMinWrites: positiveInt(env.REUSE_ALERT_MIN_WRITES, DEFAULT_REUSE_ALERT_MIN_WRITES),
   };

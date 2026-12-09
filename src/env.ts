@@ -24,6 +24,12 @@ export interface Env {
   MAIN_REFS?: string;
   SESSION_TTL_SECONDS?: string;
   MAX_ARTIFACT_BYTES?: string;
+  /** Maximum bytes in one archive object (default 4 GiB). */
+  MAX_ARCHIVE_BYTES?: string;
+  /** Multipart part size for archive uploads (default 32 MiB; R2 requires >= 5 MiB outside tests). */
+  ARCHIVE_PART_BYTES?: string;
+  /** Archives at most this size use one PUT instead of multipart (default 32 MiB). */
+  ARCHIVE_SINGLE_MAX_BYTES?: string;
   /** Analytics Engine dataset name (the same as in the METRICS binding). */
   METRICS_DATASET?: string;
   /** Sandbox writes on a branch from which an alert is raised if CI reused none of them. */

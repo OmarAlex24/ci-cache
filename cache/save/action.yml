@@ -1,0 +1,24 @@
+name: ci-cache archive save
+description: Save a portable archive through the ci-cache Worker.
+inputs:
+  path:
+    description: Newline-separated paths, globs and !excludes to cache.
+    required: true
+  key:
+    description: Primary cache key.
+    required: true
+  compression-level:
+    description: zstd compression level, 1 through 6.
+    required: false
+    default: "3"
+  url:
+    description: ci-cache Worker URL. Normally supplied by ci-cache/setup as CI_CACHE_URL.
+    required: false
+    default: ""
+  audience:
+    description: OIDC audience if a session must be acquired directly.
+    required: false
+    default: ci-cache
+runs:
+  using: node24
+  main: ../save.mjs

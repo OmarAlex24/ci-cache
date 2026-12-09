@@ -2,15 +2,15 @@ openapi: 3.1.0
 info:
   title: ci-cache
   version: 0.1.0
-  summary: CI cache (Turbo, sccache and Go) on Cloudflare R2, with anti-poisoning tiers.
+  summary: CI cache (Turbo, sccache, Go and portable archives) on Cloudflare R2, with anti-poisoning tiers.
   description: |
     Cloudflare Worker that stores the Turbo cache (Remote Cache API v8), the sccache
-    cache (WebDAV) and Go build cache objects (`GOCACHEPROG`) in R2, per repository. The tier (`main`, `main-ro`, `rama`) comes from
+    cache (WebDAV), Go build cache objects (`GOCACHEPROG`) and portable CICA0001 archives in R2, per repository. The tier (`main`, `main-ro`, `rama`) comes from
     the client's identity, never from what it asks for. `rama` is the branch tier; its wire
     value is the fixed identifier `rama`.
 
     Flow: the client exchanges its credential (GitHub Actions OIDC or a sandbox key) for a
-    session token at `POST /v1/session` and uses that token on `/v8/*`, `/dav/*` and `/v1/go/*`. Metrics
+    session token at `POST /v1/session` and uses that token on `/v8/*`, `/dav/*`, `/v1/go/*` and `/v1/archive/*`. Metrics
     (`/v1/stats*`) use separate read-only keys, which don't work for the cache.
 
     All errors are JSON `{ code, message }` with no internal details. Under `/v8/` the error
@@ -37,6 +37,8 @@ tags:
     description: Minimal WebDAV for sccache's webdav backend.
   - name: go
     description: Go build cache objects for a GOCACHEPROG client.
+  - name: archive
+    description: Content-defined portable archive cache (CICA0001) with single-shot and R2 multipart uploads.
   - name: fingerprint
     description: Cache fingerprints, so a branch's CI can compare its cache keys with its sandbox's.
   - name: metrics
@@ -432,6 +434,220 @@ paths:
         "411": { description: "Missing Content-Length" }
         "413": { $ref: "#/components/responses/PayloadTooLarge" }
 
+  /v1/archive/resolve:
+    post:
+      tags: [archive]
+      summary: Resolves an archive key exactly or by restore-key prefixes
+      operationId: resolveArchive
+      description: |
+        Exact keys are checked in the branch prefix and main/ (when the tier can read it).
+        On an exact miss, `restoreKeys` are tried in the client's declared order and the
+        newest live manifest under each prefix wins. `lookupOnly` suppresses the miss metric.
+      security: [{ sessionToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ArchiveResolveRequest" }
+      responses:
+        "200":
+          description: Archive resolution (`hit` says whether a live blob was found)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ArchiveResolveResponse" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /v1/archive/blobs/{source}/{blobId}:
+    parameters:
+      - name: source
+        in: path
+        required: true
+        description: Which server-side read prefix to use; never a client-supplied R2 prefix.
+        schema: { type: string, enum: [own, main] }
+      - name: blobId
+        in: path
+        required: true
+        schema: { type: string, pattern: "^([0-9a-f]{16,64}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$" }
+    get:
+      tags: [archive]
+      summary: Downloads an archive blob, optionally with one byte range
+      operationId: downloadArchiveBlob
+      description: |
+        Returns 206 for a valid `Range: bytes=start-end` and 200 otherwise. A GET whose
+        range starts at zero records the single hit data point for a chunked download;
+        `X-Archive-Retry: 1` suppresses a duplicate retry data point.
+      security: [{ sessionToken: [] }]
+      parameters:
+        - name: Range
+          in: header
+          schema: { type: string, pattern: "^bytes=[0-9]+-[0-9]+$" }
+        - name: X-Archive-Retry
+          in: header
+          schema: { type: string, enum: ["1"] }
+      responses:
+        "200":
+          description: Complete archive blob
+          headers:
+            Content-Length: { schema: { type: integer } }
+            Accept-Ranges: { schema: { const: bytes } }
+          content:
+            application/octet-stream:
+              schema: { type: string, contentMediaType: application/octet-stream }
+        "206":
+          description: Requested byte range
+          headers:
+            Content-Range: { schema: { type: string } }
+            Content-Length: { schema: { type: integer } }
+            Accept-Ranges: { schema: { const: bytes } }
+          content:
+            application/octet-stream:
+              schema: { type: string, contentMediaType: application/octet-stream }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "416": { description: "Invalid, unsatisfiable or multi-range Range header" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+    head:
+      tags: [archive]
+      summary: Checks an archive blob and returns its object headers
+      operationId: archiveBlobExists
+      security: [{ sessionToken: [] }]
+      responses:
+        "200": { description: "Exists, with the same object headers as GET" }
+        "400": { description: Invalid source or blob id }
+        "401": { description: Missing or invalid token }
+        "404": { description: Does not exist }
+        "429": { description: Too many requests without a valid credential from this IP }
+
+  /v1/archive/uploads:
+    post:
+      tags: [archive]
+      summary: Begins an archive upload or reuses an existing object
+      operationId: createArchiveUpload
+      description: |
+        `main-ro` receives 403. Existing keys return `exists`; a fresh same-tier content
+        hash can return `deduplicated` without uploading bytes. Otherwise the response is
+        a one-hour, domain-separated upload token for either one streaming PUT or an R2
+        multipart upload. Multipart `partSha256s` are one hash per upload part. Single-shot
+        uploads accept either one full-object hash or part-sized chunk hashes; the token's
+        `partSize` records the layout committed to the manifest. The token never acts as a
+        session token.
+      security: [{ sessionToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ArchiveUploadRequest" }
+      responses:
+        "200":
+          description: Upload state
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ArchiveUploadResponse" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+    delete:
+      tags: [archive]
+      summary: Aborts an incomplete multipart archive upload
+      operationId: abortArchiveUpload
+      security: [{ sessionToken: [] }]
+      parameters:
+        - $ref: "#/components/parameters/UploadToken"
+      responses:
+        "204": { description: Aborted (or already absent) }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /v1/archive/uploads/single:
+    put:
+      tags: [archive]
+      summary: Streams a single-shot archive blob and commits its manifest atomically
+      operationId: uploadArchiveSingle
+      security: [{ sessionToken: [] }]
+      parameters:
+        - $ref: "#/components/parameters/UploadToken"
+        - name: Content-Length
+          in: header
+          required: true
+          schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, contentMediaType: application/octet-stream }
+      responses:
+        "201": { description: Stored and committed }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "411": { description: Missing Content-Length }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /v1/archive/uploads/parts/{partNumber}:
+    parameters:
+      - name: partNumber
+        in: path
+        required: true
+        schema: { type: integer, minimum: 1, maximum: 10000 }
+    put:
+      tags: [archive]
+      summary: Streams one multipart archive part
+      operationId: uploadArchivePart
+      description: Non-final parts must be exactly the upload's uniform part size; the final part must be exactly the remaining byte count.
+      security: [{ sessionToken: [] }]
+      parameters:
+        - $ref: "#/components/parameters/UploadToken"
+        - name: Content-Length
+          in: header
+          required: true
+          schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, contentMediaType: application/octet-stream }
+      responses:
+        "200":
+          description: Stored part
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ArchivePart" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "411": { description: Missing Content-Length }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /v1/archive/uploads/complete:
+    post:
+      tags: [archive]
+      summary: Completes a multipart archive upload and commits its manifest atomically
+      operationId: completeArchiveUpload
+      security: [{ sessionToken: [] }]
+      parameters:
+        - $ref: "#/components/parameters/UploadToken"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ArchiveCompleteRequest" }
+      responses:
+        "201": { description: Completed and committed }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
   /v1/fingerprint:
     description: |
       A cache fingerprint is the output of `scripts/cache-fingerprint.sh`: everything that
@@ -618,6 +834,12 @@ components:
       description: Read-only key `rk_...` from `STATS_KEYS`; doesn't work for the cache.
 
   parameters:
+    UploadToken:
+      name: X-Upload-Token
+      in: header
+      required: true
+      description: Domain-separated one-hour upload token returned by POST /v1/archive/uploads.
+      schema: { type: string }
     ArtifactHash:
       name: hash
       in: path
@@ -661,6 +883,16 @@ components:
           schema: { $ref: "#/components/schemas/Error" }
     NotFound:
       description: Not found
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Forbidden:
+      description: Forbidden for this session, including a write attempt by the read-only main-ro tier
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Conflict:
+      description: Conflicting concurrent write
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
@@ -804,6 +1036,69 @@ components:
         event: { type: string, enum: [HIT, MISS] }
         hash: { type: string, maxLength: 128 }
         duration: { type: integer, minimum: 0 }
+    ArchiveResolveRequest:
+      type: object
+      required: [key]
+      properties:
+        key: { type: string, minLength: 1, maxLength: 512 }
+        restoreKeys:
+          type: array
+          maxItems: 10
+          items: { type: string, minLength: 1, maxLength: 512 }
+        lookupOnly: { type: boolean, default: false }
+    ArchiveResolveResponse:
+      type: object
+      required: [hit]
+      properties:
+        hit: { type: boolean }
+        exactMatch: { type: boolean }
+        matchedKey: { type: string }
+        source: { type: string, enum: [own, main] }
+        tier: { type: string, enum: [rama, main] }
+        blobId: { type: string }
+        size: { type: integer, minimum: 1 }
+        sha256: { type: string, pattern: "^[0-9a-f]{64}$" }
+        partSha256s:
+          type: [array, "null"]
+          items: { type: string, pattern: "^[0-9a-f]{64}$" }
+        partSize: { type: [integer, "null"], minimum: 1 }
+        uncompressedBytes: { type: integer, minimum: 0 }
+    ArchiveUploadRequest:
+      type: object
+      required: [key, size, sha256]
+      properties:
+        key: { type: string, minLength: 1, maxLength: 512 }
+        size: { type: integer, minimum: 1 }
+        sha256: { type: string, pattern: "^[0-9a-f]{64}$" }
+        partSha256s:
+          type: array
+          items: { type: string, pattern: "^[0-9a-f]{64}$" }
+        uncompressedBytes: { type: integer, minimum: 0 }
+    ArchiveUploadResponse:
+      type: object
+      required: [status]
+      properties:
+        status: { type: string, enum: [exists, deduplicated, ready] }
+        key: { type: string }
+        mode: { type: string, enum: [single, multipart] }
+        uploadToken: { type: string, description: One-hour domain-separated upload token; not a session token }
+        partSize: { type: integer, minimum: 1 }
+        partCount: { type: integer, minimum: 1, maximum: 10000 }
+    ArchivePart:
+      type: object
+      required: [partNumber, etag]
+      properties:
+        partNumber: { type: integer, minimum: 1 }
+        etag: { type: string, minLength: 1 }
+    ArchiveCompleteRequest:
+      type: object
+      required: [parts]
+      properties:
+        parts:
+          type: array
+          minItems: 1
+          maxItems: 10000
+          items: { $ref: "#/components/schemas/ArchivePart" }
     Counters:
       type: object
       required: [requests, hits, hitsFromMain, misses, writes, bytesRead, bytesWritten, timeSavedMs, hitRate]
@@ -842,11 +1137,12 @@ components:
             sandbox: { $ref: "#/components/schemas/Counters" }
         byProtocol:
           type: object
-          required: [turbo, sccache]
+          required: [turbo, sccache, go, archive]
           properties:
             turbo: { $ref: "#/components/schemas/Counters" }
             sccache: { $ref: "#/components/schemas/Counters" }
             go: { $ref: "#/components/schemas/Counters" }
+            archive: { $ref: "#/components/schemas/Counters" }
     BranchStats:
       type: object
       required: [branch, sandboxWrites, ciReads, ciHits, ciHitsOnSandboxObjects, reuseAlert]

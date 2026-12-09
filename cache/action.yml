@@ -1,0 +1,55 @@
+name: ci-cache archive
+description: Restore and save a portable archive through the ci-cache Worker (CICA0001, R2 multipart).
+inputs:
+  path:
+    description: Newline-separated paths, globs and !excludes to cache.
+    required: true
+  key:
+    description: Primary cache key.
+    required: true
+  restore-keys:
+    description: Newline- or comma-separated restore key prefixes, in preference order.
+    required: false
+    default: ""
+  lookup-only:
+    description: Check for a hit without downloading or extracting it.
+    required: false
+    default: "false"
+  fail-on-cache-miss:
+    description: Fail the step when the primary key is not an exact hit or a cache error occurs.
+    required: false
+    default: "false"
+  save-always:
+    description: Present for actions/cache compatibility; the post step runs on success.
+    required: false
+    default: "false"
+  compression-level:
+    description: zstd compression level, 1 through 6.
+    required: false
+    default: "3"
+  skip-save-on-main-hit:
+    description: Skip saving after an exact hit (including one served from main/).
+    required: false
+    default: "true"
+  url:
+    description: ci-cache Worker URL. Normally supplied by ci-cache/setup as CI_CACHE_URL.
+    required: false
+    default: ""
+  audience:
+    description: OIDC audience if a session must be acquired directly.
+    required: false
+    default: ci-cache
+outputs:
+  cache-hit:
+    description: "true only when the primary key matched exactly."
+  cache-primary-key:
+    description: The primary key.
+  cache-matched-key:
+    description: The key that matched, if any.
+  cache-tier:
+    description: Tier that served the hit (rama or main).
+runs:
+  using: node24
+  main: restore.mjs
+  post: save.mjs
+  post-if: success()

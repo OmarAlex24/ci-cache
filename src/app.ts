@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { timing } from "hono/timing";
 import type { JWTVerifyGetKey } from "jose";
 
+import { archiveRoutes } from "./archive/routes.ts";
 import { davRoutes } from "./dav/routes.ts";
 import type { Env } from "./env.ts";
 import { HttpError, jsonError } from "./errors.ts";
@@ -37,6 +38,7 @@ export function createApp(deps: AppDeps) {
   app.route("/", turboRoutes());
   app.route("/", davRoutes());
   app.route("/", goRoutes());
+  app.route("/", archiveRoutes());
   app.route("/", fingerprintRoutes());
   app.route("/", statsRoutes({ analytics: deps.analytics ?? analyticsFromEnv }));
 

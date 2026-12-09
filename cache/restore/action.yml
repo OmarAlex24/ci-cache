@@ -1,0 +1,45 @@
+name: ci-cache archive restore
+description: Restore a portable archive through the ci-cache Worker without saving it in post.
+inputs:
+  path:
+    description: Newline-separated paths, globs and !excludes (used for root resolution only).
+    required: true
+  key:
+    description: Primary cache key.
+    required: true
+  restore-keys:
+    description: Newline- or comma-separated restore key prefixes, in preference order.
+    required: false
+    default: ""
+  lookup-only:
+    description: Check for a hit without downloading or extracting it.
+    required: false
+    default: "false"
+  fail-on-cache-miss:
+    description: Fail when the primary key is not an exact hit or a cache error occurs.
+    required: false
+    default: "false"
+  compression-level:
+    description: Accepted for compatibility; restore does not compress.
+    required: false
+    default: "3"
+  url:
+    description: ci-cache Worker URL. Normally supplied by ci-cache/setup as CI_CACHE_URL.
+    required: false
+    default: ""
+  audience:
+    description: OIDC audience if a session must be acquired directly.
+    required: false
+    default: ci-cache
+outputs:
+  cache-hit:
+    description: "true only when the primary key matched exactly."
+  cache-primary-key:
+    description: The primary key.
+  cache-matched-key:
+    description: The key that matched, if any.
+  cache-tier:
+    description: Tier that served the hit (rama or main).
+runs:
+  using: node24
+  main: ../restore.mjs

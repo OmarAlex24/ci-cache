@@ -3,7 +3,7 @@ import type { SessionClaims, SessionKind } from "../session/token.ts";
 import { untimed, type Timer } from "../timing.ts";
 
 /** Protocols that share the `<tier>/<repoId>[/<branchKey>]/<protocol>/...` layout. */
-export type Protocol = "turbo" | "sccache" | "go";
+export type Protocol = "turbo" | "sccache" | "go" | "archive";
 
 /** Where a read came from: the session's branch or main/. */
 export type ReadSource = "own" | "main";
