@@ -113,6 +113,7 @@ try {
     "+ wrangler r2 bucket create ci-cache",
     "+ wrangler r2 bucket lifecycle add ci-cache ramas-7d ramas/ --expire-days 7 --force",
     "+ wrangler r2 bucket lifecycle add ci-cache main-30d main/ --expire-days 30 --force",
+    "+ wrangler r2 bucket lifecycle add ci-cache abort-mpu-1d  --abort-multipart-days 1 --force",
     `--name ${name} --var ALLOWED_OWNERS:acme,other-org`,
     `+ wrangler secret put SESSION_SECRET --name ${name}   (value: 48 random bytes from openssl, via stdin)`,
     `+ wrangler secret put SANDBOX_KEYS --name ${name}   (value: {}, via stdin)`,
@@ -151,19 +152,21 @@ try {
         "r2 bucket lifecycle",
         "r2 bucket lifecycle",
         "r2 bucket lifecycle",
+        "r2 bucket lifecycle",
         "deploy --config " + r.calls.find((c) => c.startsWith("deploy")).split(" ")[2],
         "secret list --name",
         "secret put SESSION_SECRET",
         "secret put SANDBOX_KEYS",
         "secret put STATS_KEYS",
       ]),
-    "calls: whoami, bucket info, the subdomain preflight, bucket, 2 lifecycle rules, deploy, then the missing secrets",
+    "calls: whoami, bucket info, the subdomain preflight, bucket, 3 lifecycle rules, deploy, then the missing secrets",
   );
   check(r.out.includes("workers.dev subdomain: example-account"), "the preflight finds the account's workers.dev subdomain");
   check(apiCalls.at(-1)?.auth === `Bearer ${OAUTH_TOKEN}` && !r.calls.join("\n").includes(OAUTH_TOKEN) && !r.out.includes(OAUTH_TOKEN), "the OAuth token goes to the API in a header, never in argv or the output");
   check(r.calls.includes("r2 bucket create my-cache --location weur"), "creates the bucket with the location hint");
   check(r.calls.includes("r2 bucket lifecycle add my-cache ramas-7d ramas/ --expire-days 7 --force"), "rule ramas-7d on ramas/");
   check(r.calls.includes("r2 bucket lifecycle add my-cache main-30d main/ --expire-days 30 --force"), "rule main-30d on main/");
+  check(r.calls.includes("r2 bucket lifecycle add my-cache abort-mpu-1d  --abort-multipart-days 1 --force"), "rule abort-mpu-1d on every prefix");
   const deploy = r.calls.find((c) => c.startsWith("deploy"));
   check(deploy.endsWith("--name ci-cache-test01 --var ALLOWED_OWNERS:acme"), "deploys with --name and --var ALLOWED_OWNERS");
   check(!deploy.includes(ROOT), "the deploy config is a temporary copy outside the repo");

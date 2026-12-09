@@ -10,14 +10,14 @@
     "build": "wrangler deploy --dry-run --outdir dist",
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
-    "lint": "oxlint --deny-warnings src test scripts",
-    "test": "vitest run && bash test/prune.test.sh",
+    "lint": "oxlint --deny-warnings src test scripts cache",
+    "test": "vitest run && node --test test/archive-format.test.mjs && bash test/prune.test.sh",
     "check": "pnpm typecheck && pnpm lint && pnpm test",
     "cf-typegen": "wrangler types --include-env=false",
     "e2e:turbo": "node scripts/e2e/turbo.mjs",
     "e2e:sccache": "node scripts/e2e/sccache.mjs",
     "e2e:go": "node scripts/e2e/go.mjs",
-    "e2e": "pnpm e2e:turbo && pnpm e2e:sccache && pnpm e2e:go && pnpm e2e:sandbox && pnpm e2e:hook && pnpm e2e:setup && pnpm e2e:fingerprint && pnpm e2e:report && pnpm e2e:bootstrap && pnpm e2e:durations && pnpm e2e:install && pnpm e2e:mint",
+    "e2e": "pnpm e2e:turbo && pnpm e2e:sccache && pnpm e2e:go && pnpm e2e:archive && pnpm e2e:sandbox && pnpm e2e:hook && pnpm e2e:setup && pnpm e2e:fingerprint && pnpm e2e:report && pnpm e2e:bootstrap && pnpm e2e:durations && pnpm e2e:install && pnpm e2e:mint",
     "lint:openapi": "pnpm --package=@redocly/cli@2.65.0 dlx redocly lint openapi.yaml",
     "e2e:sandbox": "node scripts/e2e/sandbox-env.mjs",
     "e2e:hook": "node scripts/e2e/hook.mjs",
@@ -28,7 +28,8 @@
     "lint:sh": "shellcheck prune/prune.sh test/prune.test.sh setup/setup.sh setup/fingerprint-compare.sh report/report.sh scripts/ci-cache-env.sh scripts/ci-cache-hook.sh scripts/fingerprint-diff.sh scripts/bootstrap.sh scripts/job-durations.sh scripts/install-sandbox.sh skill/ci-cache/scripts/mint-sandbox-key.sh skill/ci-cache/scripts/connect-sandbox.sh && bash scripts/install-sandbox.sh --check-sums && shellcheck -e SC1091 scripts/cache-fingerprint.sh && cmp scripts/fingerprint-diff.sh skill/ci-cache/scripts/fingerprint-diff.sh && cmp scripts/job-durations.sh skill/ci-cache/scripts/job-durations.sh",
     "e2e:durations": "node scripts/e2e/job-durations.mjs",
     "e2e:install": "node scripts/e2e/install-sandbox.mjs",
-    "e2e:mint": "node scripts/e2e/mint-sandbox-key.mjs"
+    "e2e:mint": "node scripts/e2e/mint-sandbox-key.mjs",
+    "e2e:archive": "node scripts/e2e/archive.mjs"
   },
   "devDependencies": {
     "@cloudflare/vitest-pool-workers": "0.23.0",

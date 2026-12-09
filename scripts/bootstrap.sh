@@ -20,7 +20,8 @@
 #   --dry-run                 only print the commands; runs nothing (wrangler not needed)
 #
 # Steps: preflight (logged in, R2 enabled, a workers.dev subdomain unless --domain); bucket
-# (if missing) and its 2 lifecycle rules (ramas-7d on ramas/, main-30d on main/); deploy
+# (if missing) and its 3 lifecycle rules (ramas-7d on ramas/, main-30d on main/,
+# abort-mpu-1d for incomplete multipart uploads); deploy
 # with a temporary copy of wrangler.jsonc that points at --bucket (outside the repo:
 # wrangler.jsonc is never edited); SESSION_SECRET (generated with openssl, only if missing)
 # and SANDBOX_KEYS/STATS_KEYS = {} (only if missing), always through stdin. It never prints
@@ -179,7 +180,8 @@ if ! $dry_run; then
   fi
 fi
 
-# 1. Bucket and the 2 lifecycle rules (they cover every repo: the tier is the key's first segment).
+# 1. Bucket and the 3 lifecycle rules. The object expiry rules cover every repo (the tier
+#    is the key's first segment); abort-mpu-1d applies to incomplete multipart uploads anywhere.
 if $bucket_exists; then
   echo "bootstrap: bucket $bucket already exists"
   [[ -z $location ]] || echo "bootstrap: (--location only applies to a new bucket)"
@@ -204,6 +206,11 @@ for rule in "ramas-7d ramas/ 7" "main-30d main/ 30"; do
     step r2 bucket lifecycle add "$bucket" "$id" "$prefix" --expire-days "$days" --force
   fi
 done
+if grep -qw -- "abort-mpu-1d" <<<"$rules"; then
+  echo "bootstrap: lifecycle rule abort-mpu-1d already exists"
+else
+  step r2 bucket lifecycle add "$bucket" abort-mpu-1d "" --abort-multipart-days 1 --force
+fi
 
 # 2. A temporary copy of wrangler.jsonc pointing at --bucket (and --rate-limit-namespace).
 #    wrangler.jsonc stays as it is, so `pnpm run deploy` keeps deploying the original setup.

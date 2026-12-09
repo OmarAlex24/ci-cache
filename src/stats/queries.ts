@@ -84,7 +84,7 @@ export interface Counters {
   hitRate: number | null;
 }
 
-const PROTOCOLS = ["turbo", "sccache", "go"] as const;
+const PROTOCOLS = ["turbo", "sccache", "go", "archive"] as const;
 
 export function emptyCounters(): Counters {
   return { requests: 0, hits: 0, hitsFromMain: 0, misses: 0, writes: 0, bytesRead: 0, bytesWritten: 0, timeSavedMs: 0, hitRate: null };
