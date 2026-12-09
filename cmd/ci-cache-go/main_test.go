@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -347,6 +349,9 @@ func TestRemoteGetVerifiesHashStoresL1AndPreservesTime(t *testing.T) {
 		if r.Header.Get("Authorization") != "Bearer test-session-token" {
 			t.Errorf("missing bearer token")
 		}
+		if r.Header.Get("x-go-accept-encoding") != "gzip" {
+			t.Errorf("x-go-accept-encoding = %q, want gzip", r.Header.Get("x-go-accept-encoding"))
+		}
 		w.Header().Set("x-go-output-id", hex.EncodeToString(output[:]))
 		w.Header().Set("x-go-time-ns", strconv.FormatInt(timeNS, 10))
 		_, _ = w.Write(body)
@@ -424,10 +429,53 @@ func TestCorruptedRemoteBodyIsNeverTrusted(t *testing.T) {
 }
 
 type uploadedObject struct {
-	path     string
-	outputID string
-	timeNS   string
-	body     []byte
+	path          string
+	outputID      string
+	timeNS        string
+	encoding      string
+	contentLength int64
+	body          []byte
+}
+
+func gunzip(t *testing.T, data []byte) []byte {
+	t.Helper()
+	reader, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return plain
+}
+
+func gzipData(t *testing.T, data []byte) []byte {
+	t.Helper()
+	var compressed bytes.Buffer
+	writer, err := gzip.NewWriterLevel(&compressed, gzip.BestSpeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return compressed.Bytes()
+}
+
+func highEntropyBytes(n int) []byte {
+	out := make([]byte, 0, n)
+	for i := 0; len(out) < n; i++ {
+		sum := sha256.Sum256([]byte(fmt.Sprintf("entropy-%d", i)))
+		out = append(out, sum[:]...)
+	}
+	return out[:n]
 }
 
 func TestPutStreamsLargeBodyAndUploadsToRemoteBeforeClose(t *testing.T) {
@@ -438,7 +486,14 @@ func TestPutStreamsLargeBodyAndUploadsToRemoteBeforeClose(t *testing.T) {
 			return
 		}
 		body, _ := io.ReadAll(r.Body)
-		uploads <- uploadedObject{path: r.URL.Path, outputID: r.Header.Get("x-go-output-id"), timeNS: r.Header.Get("x-go-time-ns"), body: body}
+		uploads <- uploadedObject{
+			path:          r.URL.Path,
+			outputID:      r.Header.Get("x-go-output-id"),
+			timeNS:        r.Header.Get("x-go-time-ns"),
+			encoding:      r.Header.Get("x-go-encoding"),
+			contentLength: r.ContentLength,
+			body:          body,
+		}
 		w.WriteHeader(http.StatusCreated)
 	}))
 	defer server.Close()
@@ -462,8 +517,17 @@ func TestPutStreamsLargeBodyAndUploadsToRemoteBeforeClose(t *testing.T) {
 		if upload.path != "/v1/go/"+hex.EncodeToString(action) {
 			t.Fatalf("upload used wrong action key: %s", upload.path)
 		}
-		if upload.outputID != hex.EncodeToString(output[:]) || !bytes.Equal(upload.body, body) {
-			t.Fatalf("uploaded object mismatch: output=%s bytes=%d", upload.outputID, len(upload.body))
+		if upload.outputID != hex.EncodeToString(output[:]) {
+			t.Fatalf("uploaded object mismatch: output=%s", upload.outputID)
+		}
+		if upload.encoding != "gzip" {
+			t.Fatalf("compressible large object uploaded with encoding %q", upload.encoding)
+		}
+		if upload.contentLength != int64(len(upload.body)) || int64(len(upload.body)) >= int64(len(body)) {
+			t.Fatalf("compressed upload lengths: content-length=%d body=%d original=%d", upload.contentLength, len(upload.body), len(body))
+		}
+		if plain := gunzip(t, upload.body); !bytes.Equal(plain, body) {
+			t.Fatalf("gzip upload round trip mismatch: got %d bytes, want %d", len(plain), len(body))
 		}
 		if _, err := strconv.ParseInt(upload.timeNS, 10, 64); err != nil {
 			t.Fatalf("invalid x-go-time-ns %q", upload.timeNS)
@@ -474,6 +538,9 @@ func TestPutStreamsLargeBodyAndUploadsToRemoteBeforeClose(t *testing.T) {
 	stats := readStatsFile(t, statsDir)
 	if stats.Writes != 1 || stats.BytesWritten != int64(len(body)) || stats.WriteSkippedLarge != 0 {
 		t.Fatalf("unexpected write stats: %+v", stats)
+	}
+	if stats.RemoteWrites != 1 || stats.RemoteWritesDropped != 0 || stats.BytesWrittenWire == 0 || stats.BytesWrittenWire >= stats.BytesWritten {
+		t.Fatalf("unexpected remote wire stats: %+v", stats)
 	}
 }
 
@@ -573,14 +640,17 @@ func TestUnreachableRemoteAndReadOnlyDoNotBreakBuild(t *testing.T) {
 	}
 }
 
-func TestCircuitBreakerDisablesAfterFiveTransportFailures(t *testing.T) {
+func TestGetCircuitBreakerDisablesAfterTenTransportFailures(t *testing.T) {
 	stats := &cacheStats{}
 	r := newRemoteClient(config{remoteURL: "http://127.0.0.1:1", token: "token", l1Dir: t.TempDir(), maxRemote: defaultMaxRemoteBytes}, stats)
-	for range 5 {
+	for range breakerFailureLimit {
 		_, _, _ = r.get(t.TempDir(), sha("never-indexed"))
 	}
-	if !r.disabled.Load() {
-		t.Fatal("remote was not disabled after five consecutive network errors")
+	if !r.getDisabled.Load() {
+		t.Fatal("GETs were not disabled after ten consecutive network errors")
+	}
+	if r.putDisabled.Load() {
+		t.Fatal("GET transport failures disabled PUTs")
 	}
 }
 
@@ -591,7 +661,7 @@ func TestReadOnlyEnvPreventsRemotePut(t *testing.T) {
 		w.WriteHeader(http.StatusCreated)
 	}))
 	defer server.Close()
-	_, _ = configure(t, server.URL)
+	_, statsDir := configure(t, server.URL)
 	t.Setenv("CI_CACHE_GO_READONLY", "1")
 	action := sha("action-ro")
 	body := []byte("ro")
@@ -604,5 +674,523 @@ func TestReadOnlyEnvPreventsRemotePut(t *testing.T) {
 	}
 	if puts.Load() != 0 {
 		t.Fatal("read-only process wrote to the remote cache")
+	}
+	if stats := readStatsFile(t, statsDir); stats.RemoteWrites != 0 || stats.RemoteWritesDropped != 1 {
+		t.Fatalf("read-only upload was not reported as dropped: %+v", stats)
+	}
+}
+
+func TestGzipWireRoundTripAndWireStats(t *testing.T) {
+	type storedObject struct {
+		body     []byte
+		outputID string
+		timeNS   string
+		encoding string
+	}
+	var mu sync.Mutex
+	objects := make(map[string]storedObject)
+	var putWireBytes atomic.Int64
+	var sawAcceptGzip atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPut:
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			putWireBytes.Store(int64(len(body)))
+			mu.Lock()
+			objects[r.URL.Path] = storedObject{
+				body:     body,
+				outputID: r.Header.Get("x-go-output-id"),
+				timeNS:   r.Header.Get("x-go-time-ns"),
+				encoding: r.Header.Get("x-go-encoding"),
+			}
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+		case http.MethodGet:
+			if r.Header.Get("x-go-accept-encoding") == "gzip" {
+				sawAcceptGzip.Store(true)
+			}
+			mu.Lock()
+			object, ok := objects[r.URL.Path]
+			mu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("x-go-output-id", object.outputID)
+			w.Header().Set("x-go-time-ns", object.timeNS)
+			if object.encoding != "" {
+				w.Header().Set("x-go-encoding", object.encoding)
+			}
+			_, _ = w.Write(object.body)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer server.Close()
+
+	_, putStatsDir := configure(t, server.URL)
+	action := sha("action-gzip-roundtrip")
+	body := bytes.Repeat([]byte("abcdefghijklmnopqrstuvwxyz012345"), 4096)
+	output := sha256.Sum256(body)
+	var in strings.Builder
+	appendRequest(&in, 1, "put", action, output[:], body)
+	in.WriteString(closeInput(2))
+	out, err := runProtocol(t, in.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	responses, _ := decodeResponses(t, out)
+	if responses[1].Err != "" || responses[2].Err != "" {
+		t.Fatalf("compressing put did not complete: %+v", responses)
+	}
+	key := "/v1/go/" + hex.EncodeToString(action)
+	mu.Lock()
+	stored, ok := objects[key]
+	mu.Unlock()
+	if !ok {
+		t.Fatal("compressed object was not uploaded")
+	}
+	if stored.encoding != "gzip" {
+		t.Fatalf("compressible object stored with encoding %q", stored.encoding)
+	}
+	if !bytes.Equal(gunzip(t, stored.body), body) {
+		t.Fatal("server received a gzip body that does not decompress to the L1 object")
+	}
+	putStats := readStatsFile(t, putStatsDir)
+	if putStats.RemoteWrites != 1 || putStats.RemoteWritesDropped != 0 {
+		t.Fatalf("unexpected remote write accounting: %+v", putStats)
+	}
+	if putStats.BytesWritten != int64(len(body)) || putStats.BytesWrittenWire != int64(len(stored.body)) || putStats.BytesWrittenWire >= putStats.BytesWritten {
+		t.Fatalf("wire write stats do not reflect compression: %+v stored=%d", putStats, len(stored.body))
+	}
+
+	t.Setenv("CI_CACHE_GO_DIR", t.TempDir())
+	getStatsDir := t.TempDir()
+	t.Setenv("CI_CACHE_GO_STATS_DIR", getStatsDir)
+	in.Reset()
+	appendRequest(&in, 1, "get", action, nil, nil)
+	in.WriteString(closeInput(2))
+	out, err = runProtocol(t, in.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	responses, _ = decodeResponses(t, out)
+	res := responses[1]
+	if res.Err != "" || res.Miss || res.Size != int64(len(body)) {
+		t.Fatalf("gzip object did not hit after decompression: %+v", res)
+	}
+	installed, err := os.ReadFile(res.DiskPath)
+	if err != nil || !bytes.Equal(installed, body) {
+		t.Fatalf("decompressed L1 object mismatch: len=%d err=%v", len(installed), err)
+	}
+	if !sawAcceptGzip.Load() {
+		t.Fatal("GET did not advertise gzip support")
+	}
+	getStats := readStatsFile(t, getStatsDir)
+	if getStats.RemoteHits != 1 || getStats.BytesRead != int64(len(body)) || getStats.BytesReadWire != int64(len(stored.body)) || getStats.BytesReadWire >= getStats.BytesRead {
+		t.Fatalf("wire read stats do not reflect compression: %+v stored=%d", getStats, len(stored.body))
+	}
+}
+
+func TestSmallAndIncompressibleObjectsUploadRaw(t *testing.T) {
+	var mu sync.Mutex
+	uploads := make(map[string]uploadedObject)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		uploads[r.URL.Path] = uploadedObject{encoding: r.Header.Get("x-go-encoding"), body: body}
+		mu.Unlock()
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer server.Close()
+	_, statsDir := configure(t, server.URL)
+
+	smallAction := sha("action-small-raw")
+	small := bytes.Repeat([]byte("s"), 100)
+	smallOutput := sha256.Sum256(small)
+	incompressibleAction := sha("action-incompressible-raw")
+	incompressible := highEntropyBytes(2048)
+	incompressibleOutput := sha256.Sum256(incompressible)
+	var in strings.Builder
+	appendRequest(&in, 1, "put", smallAction, smallOutput[:], small)
+	appendRequest(&in, 2, "put", incompressibleAction, incompressibleOutput[:], incompressible)
+	in.WriteString(closeInput(3))
+	out, err := runProtocol(t, in.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	responses, _ := decodeResponses(t, out)
+	if responses[1].Err != "" || responses[2].Err != "" || responses[3].Err != "" {
+		t.Fatalf("raw puts did not complete: %+v", responses)
+	}
+	for actionHex, body := range map[string][]byte{hex.EncodeToString(smallAction): small, hex.EncodeToString(incompressibleAction): incompressible} {
+		mu.Lock()
+		upload, ok := uploads["/v1/go/"+actionHex]
+		mu.Unlock()
+		if !ok {
+			t.Fatalf("object %s was not uploaded", actionHex)
+		}
+		if upload.encoding != "" || !bytes.Equal(upload.body, body) {
+			t.Fatalf("raw object uploaded encoded or corrupted: encoding=%q body=%d want=%d", upload.encoding, len(upload.body), len(body))
+		}
+	}
+	stats := readStatsFile(t, statsDir)
+	wantWire := int64(len(small) + len(incompressible))
+	if stats.RemoteWrites != 2 || stats.RemoteWritesDropped != 0 || stats.BytesWrittenWire != wantWire {
+		t.Fatalf("unexpected raw write stats: %+v want wire %d", stats, wantWire)
+	}
+}
+
+func TestCorruptGzipAndHashMismatchAfterDecompressionAreMisses(t *testing.T) {
+	for name, encoded := range map[string]func(t *testing.T, plain []byte) []byte{
+		"corrupt gzip": func(t *testing.T, plain []byte) []byte {
+			t.Helper()
+			return []byte("this is not a gzip stream")
+		},
+		"hash mismatch after decompression": func(t *testing.T, plain []byte) []byte {
+			t.Helper()
+			return gzipData(t, []byte("different uncompressed bytes"))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			action := sha("action-bad-gzip-" + name)
+			plain := []byte("correct uncompressed object")
+			output := sha256.Sum256(plain)
+			encodedBody := encoded(t, plain)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("x-go-output-id", hex.EncodeToString(output[:]))
+				w.Header().Set("x-go-encoding", "gzip")
+				_, _ = w.Write(encodedBody)
+			}))
+			defer server.Close()
+			l1, statsDir := configure(t, server.URL)
+			var in strings.Builder
+			appendRequest(&in, 1, "get", action, nil, nil)
+			in.WriteString(closeInput(2))
+			out, err := runProtocol(t, in.String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			responses, _ := decodeResponses(t, out)
+			if res := responses[1]; !res.Miss || res.Err != "" || res.DiskPath != "" {
+				t.Fatalf("bad gzip object did not fail open as a miss: %+v", res)
+			}
+			if _, err := os.Stat(outputPath(l1, output[:])); !os.IsNotExist(err) {
+				t.Fatalf("corrupt object exists in L1: %v", err)
+			}
+			if _, err := os.Stat(indexPath(l1, action)); !os.IsNotExist(err) {
+				t.Fatalf("corrupt object index exists in L1: %v", err)
+			}
+			stats := readStatsFile(t, statsDir)
+			if stats.Misses != 1 || stats.RemoteErrors != 1 || stats.RemoteHits != 0 {
+				t.Fatalf("unexpected corrupt gzip stats: %+v", stats)
+			}
+		})
+	}
+}
+
+func TestUnexpectedRemoteEncodingIsACleanMiss(t *testing.T) {
+	action := sha("action-unexpected-encoding")
+	body := []byte("plain")
+	output := sha256.Sum256(body)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("x-go-output-id", hex.EncodeToString(output[:]))
+		w.Header().Set("x-go-encoding", "br")
+		_, _ = w.Write(body)
+	}))
+	defer server.Close()
+	_, statsDir := configure(t, server.URL)
+	var in strings.Builder
+	appendRequest(&in, 1, "get", action, nil, nil)
+	in.WriteString(closeInput(2))
+	out, err := runProtocol(t, in.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	responses, _ := decodeResponses(t, out)
+	if res := responses[1]; !res.Miss || res.Err != "" {
+		t.Fatalf("unexpected encoding did not fail open as a miss: %+v", res)
+	}
+	if stats := readStatsFile(t, statsDir); stats.RemoteErrors != 1 || stats.RemoteHits != 0 {
+		t.Fatalf("unexpected encoding stats: %+v", stats)
+	}
+}
+
+func TestTransient503IsRetriedOnceForGetAndPut(t *testing.T) {
+	action := sha("action-retry")
+	body := []byte("retry body")
+	output := sha256.Sum256(body)
+	var getCalls, putCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			if getCalls.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("x-go-output-id", hex.EncodeToString(output[:]))
+			_, _ = w.Write(body)
+		case http.MethodPut:
+			_, _ = io.Copy(io.Discard, r.Body)
+			if putCalls.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+		}
+	}))
+	defer server.Close()
+	_, statsDir := configure(t, server.URL)
+	var in strings.Builder
+	appendRequest(&in, 1, "get", action, nil, nil)
+	appendRequest(&in, 2, "put", action, output[:], body)
+	in.WriteString(closeInput(3))
+	out, err := runProtocol(t, in.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	responses, _ := decodeResponses(t, out)
+	if responses[1].Miss || responses[1].Err != "" || responses[2].Err != "" || responses[3].Err != "" {
+		t.Fatalf("transient 503 did not retry cleanly: %+v", responses)
+	}
+	if getCalls.Load() != 2 || putCalls.Load() != 2 {
+		t.Fatalf("retry counts: GET=%d PUT=%d, want 2 each", getCalls.Load(), putCalls.Load())
+	}
+	stats := readStatsFile(t, statsDir)
+	if stats.RemoteErrors != 0 || stats.RemoteHits != 1 || stats.RemoteWrites != 1 || stats.RemoteWritesDropped != 0 {
+		t.Fatalf("successful retries must not count as errors or drops: %+v", stats)
+	}
+}
+
+func TestPutCircuitBreakerDoesNotDisableGets(t *testing.T) {
+	getAction := sha("action-breaker-get")
+	getBody := []byte("get still works")
+	getOutput := sha256.Sum256(getBody)
+	var putCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			putCalls.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("x-go-output-id", hex.EncodeToString(getOutput[:]))
+		_, _ = w.Write(getBody)
+	}))
+	defer server.Close()
+
+	stats := &cacheStats{}
+	l1 := t.TempDir()
+	r := newRemoteClient(config{remoteURL: server.URL, token: "token", l1Dir: l1, maxRemote: defaultMaxRemoteBytes}, stats)
+	putAction := sha("action-breaker-put")
+	putBody := []byte("x")
+	putOutput := sha256.Sum256(putBody)
+	putPath := filepath.Join(l1, "put-object")
+	if err := os.WriteFile(putPath, putBody, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for range breakerFailureLimit {
+		if ok, _ := r.put(l1, putPath, putAction, putOutput[:], int64(len(putBody)), 1); ok {
+			t.Fatal("PUT unexpectedly succeeded against a 500 server")
+		}
+	}
+	if !r.putDisabled.Load() {
+		t.Fatal("PUT circuit breaker did not trip after ten consecutive failures")
+	}
+	if r.getDisabled.Load() {
+		t.Fatal("PUT failures disabled GETs")
+	}
+	callsAfterBreaker := putCalls.Load()
+	if ok, _ := r.put(l1, putPath, putAction, putOutput[:], int64(len(putBody)), 1); ok {
+		t.Fatal("PUT succeeded after its circuit breaker tripped")
+	}
+	if putCalls.Load() != callsAfterBreaker {
+		t.Fatal("disabled PUT circuit still sent a request")
+	}
+	if _, _, ok := r.get(l1, getAction); !ok {
+		t.Fatal("GET did not hit remote after the PUT circuit breaker tripped")
+	}
+}
+
+func TestSmallPutFastLaneBypassesLargePutQueue(t *testing.T) {
+	largeStarted := make(chan struct{}, 24)
+	releaseLarge := make(chan struct{})
+	smallStarted := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		switch r.Header.Get("x-go-time-ns") {
+		case "1":
+			largeStarted <- struct{}{}
+			<-releaseLarge
+		case "2":
+			smallStarted <- struct{}{}
+		}
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer server.Close()
+	released := false
+	defer func() {
+		if !released {
+			close(releaseLarge)
+		}
+	}()
+
+	stats := &cacheStats{}
+	l1 := t.TempDir()
+	r := newRemoteClient(config{remoteURL: server.URL, token: "token", l1Dir: l1, maxRemote: defaultMaxRemoteBytes}, stats)
+	largeBody := bytes.Repeat([]byte("large"), (smallPutMaxBytes/5)+1)
+	largePath := filepath.Join(l1, "large-object")
+	if err := os.WriteFile(largePath, largeBody, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	largeOutput := sha256.Sum256(largeBody)
+	largeAction := sha("action-large-lane")
+	var largeWG sync.WaitGroup
+	for range cap(r.putSem) {
+		largeWG.Add(1)
+		go func() {
+			defer largeWG.Done()
+			_, _ = r.put(l1, largePath, largeAction, largeOutput[:], int64(len(largeBody)), 1)
+		}()
+	}
+	for range cap(r.putSem) {
+		select {
+		case <-largeStarted:
+		case <-time.After(4 * time.Second):
+			t.Fatal("large PUTs did not occupy the large-object lane")
+		}
+	}
+
+	smallBody := []byte("small metadata object")
+	smallPath := filepath.Join(l1, "small-object")
+	if err := os.WriteFile(smallPath, smallBody, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	smallOutput := sha256.Sum256(smallBody)
+	smallDone := make(chan struct{})
+	go func() {
+		_, _ = r.put(l1, smallPath, sha("action-small-lane"), smallOutput[:], int64(len(smallBody)), 2)
+		close(smallDone)
+	}()
+	select {
+	case <-smallStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("small PUT waited behind large PUTs instead of using the fast lane")
+	}
+	select {
+	case <-smallDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("small PUT did not finish while large PUTs were blocked")
+	}
+	close(releaseLarge)
+	released = true
+	largeWG.Wait()
+}
+
+func TestFailedRemoteWriteIsReportedDropped(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	_, statsDir := configure(t, server.URL)
+	action := sha("action-failed-write")
+	body := []byte("x")
+	output := sha256.Sum256(body)
+	var in strings.Builder
+	appendRequest(&in, 1, "put", action, output[:], body)
+	in.WriteString(closeInput(2))
+	out, err := runProtocol(t, in.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	responses, _ := decodeResponses(t, out)
+	if responses[1].Err != "" || responses[2].Err != "" {
+		t.Fatalf("failed remote write broke the local build: %+v", responses)
+	}
+	stats := readStatsFile(t, statsDir)
+	if stats.RemoteErrors != 1 || stats.RemoteWrites != 0 || stats.RemoteWritesDropped != 1 {
+		t.Fatalf("failed upload was not accurately reported: %+v", stats)
+	}
+}
+
+func TestCloseTimeoutReportsUndrainedUploadsDropped(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		<-release
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer server.Close()
+	released := false
+	defer func() {
+		if !released {
+			close(release)
+		}
+	}()
+	_, statsDir := configure(t, server.URL)
+	t.Setenv("CI_CACHE_GO_CLOSE_TIMEOUT", "50ms")
+	action := sha("action-close-timeout")
+	body := []byte("x")
+	output := sha256.Sum256(body)
+	var in strings.Builder
+	appendRequest(&in, 1, "put", action, output[:], body)
+	in.WriteString(closeInput(2))
+	out, err := runProtocol(t, in.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	responses, _ := decodeResponses(t, out)
+	if responses[1].Err != "" || responses[2].Err != "" {
+		t.Fatalf("close timeout broke the local build: %+v", responses)
+	}
+	stats := readStatsFile(t, statsDir)
+	if stats.RemoteWrites != 0 || stats.RemoteWritesDropped != 1 {
+		t.Fatalf("undrained upload was not reported as dropped: %+v", stats)
+	}
+	close(release)
+	released = true
+}
+
+func TestPrepareUploadPayloadUsesTemporaryFileForLargeCompressibleObjects(t *testing.T) {
+	l1 := t.TempDir()
+	body := bytes.Repeat([]byte("compressible-large-object"), (gzipMemoryMaxBytes/25)+1)
+	path := filepath.Join(l1, "large")
+	if err := os.WriteFile(path, body, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := prepareUploadPayload(l1, path, int64(len(body)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if payload.encoding != "gzip" || payload.size >= int64(len(body)) {
+		t.Fatalf("large compressible payload: encoding=%q size=%d original=%d", payload.encoding, payload.size, len(body))
+	}
+	reader, err := payload.open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, ok := reader.(*os.File)
+	if !ok {
+		t.Fatalf("large compressed payload did not use a file-backed reader: %T", reader)
+	}
+	tmpName := file.Name()
+	compressed, err := io.ReadAll(reader)
+	_ = reader.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gunzip(t, compressed), body) {
+		t.Fatal("file-backed gzip payload does not round trip")
+	}
+	payload.cleanup()
+	if _, err := os.Stat(tmpName); !os.IsNotExist(err) {
+		t.Fatalf("compressed temporary file was not removed: %v", err)
 	}
 }

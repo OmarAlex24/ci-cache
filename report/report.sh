@@ -99,19 +99,22 @@ percent() { # <part> <total>
 }
 
 
-# `local_hits remote_hits misses writes skipped_large bytes_read bytes_written remote_errors remote_read_ms`
-# summed over the ci-cache-go stats files ($RUNNER_TEMP/ci-cache/go-stats/*.json).
+# `local_hits remote_hits misses writes skipped_large bytes_read bytes_written remote_errors remote_read_ms
+#  remote_writes remote_writes_dropped bytes_read_wire bytes_written_wire`
+# summed over the ci-cache-go stats files ($RUNNER_TEMP/ci-cache/go-stats/*.json). The last
+# four are v1.3.0 fields; they default to zero in v1.2.0 stats files.
 go_counts() { # <json files...>
   if command -v jq >/dev/null 2>&1; then
     jq -rs 'def total($f): [.[].[$f]? // 0] | add // 0;
       [total("local_hits"), total("remote_hits"), total("misses"), total("writes"), total("write_skipped_large"),
-       total("bytes_read"), total("bytes_written"), total("remote_errors"), total("remote_read_ms")] | @tsv' "$@"
+       total("bytes_read"), total("bytes_written"), total("remote_errors"), total("remote_read_ms"),
+       total("remote_writes"), total("remote_writes_dropped"), total("bytes_read_wire"), total("bytes_written_wire")] | @tsv' "$@"
   else
     python3 -c '
 import json, sys
 rows = [json.load(open(f)) for f in sys.argv[1:]]
 def total(name): return sum(int(r.get(name) or 0) for r in rows)
-print(*(total(n) for n in ("local_hits", "remote_hits", "misses", "writes", "write_skipped_large", "bytes_read", "bytes_written", "remote_errors", "remote_read_ms")), sep="\t")' "$@"
+print(*(total(n) for n in ("local_hits", "remote_hits", "misses", "writes", "write_skipped_large", "bytes_read", "bytes_written", "remote_errors", "remote_read_ms", "remote_writes", "remote_writes_dropped", "bytes_read_wire", "bytes_written_wire")), sep="\t")' "$@"
   fi
 }
 
@@ -216,14 +219,20 @@ go_files=()
 while IFS= read -r file; do go_files+=("$file"); done < <(find "$state/go-stats" -maxdepth 1 -type f -name '*.json' 2>/dev/null | sort)
 if ((${#go_files[@]} > 0)); then
   if counts=$(go_counts "${go_files[@]}" 2>/dev/null) && [[ -n $counts ]]; then
-    IFS=$'\t' read -r local_hits remote_hits misses writes skipped_large bytes_read bytes_written remote_errors remote_read_ms <<<"$counts"
+    IFS=$'\t' read -r local_hits remote_hits misses writes skipped_large bytes_read bytes_written remote_errors remote_read_ms remote_writes remote_writes_dropped bytes_read_wire bytes_written_wire <<<"$counts"
     lookups=$((local_hits + remote_hits + misses))
     if ((lookups == 0)); then
       go_row="no Go cache lookups in ${#go_files[@]} process(es)"
     else
       hits=$((local_hits + remote_hits))
-      go_row="$hits of $lookups lookups hit ($(percent "$hits" "$lookups")): $local_hits local, $remote_hits remote, $misses misses; $(bytes_human "$bytes_read") read, $(bytes_human "$bytes_written") written in $writes writes"
+      read_part="$(bytes_human "$bytes_read") read"
+      ((bytes_read_wire > 0)) && read_part+=" ($(bytes_human "$bytes_read_wire") on wire)"
+      write_part="$(bytes_human "$bytes_written") written in $writes writes"
+      ((bytes_written_wire > 0)) && write_part+=" ($(bytes_human "$bytes_written_wire") on wire)"
+      go_row="$hits of $lookups lookups hit ($(percent "$hits" "$lookups")): $local_hits local, $remote_hits remote, $misses misses; $read_part, $write_part"
       details=()
+      ((remote_writes > 0)) && details+=("$remote_writes remote writes")
+      ((remote_writes_dropped > 0)) && details+=("$remote_writes_dropped remote writes dropped")
       ((remote_read_ms > 0)) && details+=("$(duration "$remote_read_ms") reading remote hits")
       ((skipped_large > 0)) && details+=("$skipped_large writes skipped over the size cap")
       ((remote_errors > 0)) && details+=("$remote_errors remote errors")

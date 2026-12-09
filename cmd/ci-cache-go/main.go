@@ -3,8 +3,11 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -22,11 +25,18 @@ import (
 	"time"
 )
 
-var version = "1.2.0"
+var version = "1.3.0"
 
 const (
 	defaultMaxRemoteBytes = 100 * 1024 * 1024
 	requestTimeout        = 30 * time.Second
+	defaultCloseTimeout   = 45 * time.Second
+	getRetryBackoff       = 100 * time.Millisecond
+	putRetryBackoff       = 150 * time.Millisecond
+	breakerFailureLimit   = 10
+	gzipMinBytes          = 512
+	gzipMemoryMaxBytes    = 4 * 1024 * 1024
+	smallPutMaxBytes      = 64 * 1024
 )
 
 type cacheRequest struct {
@@ -56,27 +66,35 @@ type indexEntry struct {
 }
 
 type cacheStats struct {
-	localHits         atomic.Int64
-	remoteHits        atomic.Int64
-	misses            atomic.Int64
-	writes            atomic.Int64
-	writeSkippedLarge atomic.Int64
-	bytesRead         atomic.Int64
-	bytesWritten      atomic.Int64
-	remoteErrors      atomic.Int64
-	remoteReadMS      atomic.Int64
+	localHits           atomic.Int64
+	remoteHits          atomic.Int64
+	misses              atomic.Int64
+	writes              atomic.Int64
+	writeSkippedLarge   atomic.Int64
+	bytesRead           atomic.Int64
+	bytesWritten        atomic.Int64
+	remoteErrors        atomic.Int64
+	remoteReadMS        atomic.Int64
+	remoteWrites        atomic.Int64
+	remoteWritesDropped atomic.Int64
+	bytesReadWire       atomic.Int64
+	bytesWrittenWire    atomic.Int64
 }
 
 type statsJSON struct {
-	LocalHits         int64 `json:"local_hits"`
-	RemoteHits        int64 `json:"remote_hits"`
-	Misses            int64 `json:"misses"`
-	Writes            int64 `json:"writes"`
-	WriteSkippedLarge int64 `json:"write_skipped_large"`
-	BytesRead         int64 `json:"bytes_read"`
-	BytesWritten      int64 `json:"bytes_written"`
-	RemoteErrors      int64 `json:"remote_errors"`
-	RemoteReadMS      int64 `json:"remote_read_ms"`
+	LocalHits           int64 `json:"local_hits"`
+	RemoteHits          int64 `json:"remote_hits"`
+	Misses              int64 `json:"misses"`
+	Writes              int64 `json:"writes"`
+	WriteSkippedLarge   int64 `json:"write_skipped_large"`
+	BytesRead           int64 `json:"bytes_read"`
+	BytesWritten        int64 `json:"bytes_written"`
+	RemoteErrors        int64 `json:"remote_errors"`
+	RemoteReadMS        int64 `json:"remote_read_ms"`
+	RemoteWrites        int64 `json:"remote_writes"`
+	RemoteWritesDropped int64 `json:"remote_writes_dropped"`
+	BytesReadWire       int64 `json:"bytes_read_wire"`
+	BytesWrittenWire    int64 `json:"bytes_written_wire"`
 }
 
 type config struct {
@@ -115,7 +133,7 @@ func loadConfig() config {
 			maxBytes = n
 		}
 	}
-	closeTimeout := 15 * time.Second
+	closeTimeout := defaultCloseTimeout
 	if raw := os.Getenv("CI_CACHE_GO_CLOSE_TIMEOUT"); raw != "" {
 		if d, err := time.ParseDuration(raw); err == nil && d >= 0 {
 			closeTimeout = d
@@ -327,36 +345,49 @@ func parseHex64(raw string) ([]byte, bool) {
 }
 
 type remoteClient struct {
-	base      string
-	token     string
-	client    *http.Client
-	disabled  atomic.Bool
-	readOnly  atomic.Bool
-	failures  atomic.Int32
-	getSem    chan struct{}
-	putSem    chan struct{}
-	stats     *cacheStats
-	maxRemote int64
-	initialRO bool
+	base        string
+	token       string
+	getClient   *http.Client
+	putClient   *http.Client
+	getDisabled atomic.Bool
+	putDisabled atomic.Bool
+	readOnly    atomic.Bool
+	getFailures atomic.Int32
+	putFailures atomic.Int32
+	getSem      chan struct{}
+	putSem      chan struct{}
+	smallPutSem chan struct{}
+	stats       *cacheStats
+	maxRemote   int64
+}
+
+func newHTTPClient(maxConns int) *http.Client {
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	transport := &http.Transport{
+		ForceAttemptHTTP2:     false,
+		TLSNextProto:          make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
+		MaxConnsPerHost:       maxConns,
+		MaxIdleConnsPerHost:   maxConns,
+		MaxIdleConns:          maxConns * 2,
+		IdleConnTimeout:       90 * time.Second,
+		ResponseHeaderTimeout: 20 * time.Second,
+		DisableCompression:    true,
+		DialContext:           dialer.DialContext,
+	}
+	return &http.Client{Transport: transport}
 }
 
 func newRemoteClient(cfg config, stats *cacheStats) *remoteClient {
-	dialer := &net.Dialer{Timeout: 5 * time.Second}
-	transport := &http.Transport{
-		ForceAttemptHTTP2:     true,
-		MaxIdleConnsPerHost:   32,
-		DialContext:           dialer.DialContext,
-		ResponseHeaderTimeout: 15 * time.Second,
-	}
 	r := &remoteClient{
-		base:      cfg.remoteURL,
-		token:     cfg.token,
-		client:    &http.Client{Transport: transport},
-		getSem:    make(chan struct{}, 16),
-		putSem:    make(chan struct{}, 12),
-		stats:     stats,
-		maxRemote: cfg.maxRemote,
-		initialRO: cfg.readOnly,
+		base:        cfg.remoteURL,
+		token:       cfg.token,
+		getClient:   newHTTPClient(48),
+		putClient:   newHTTPClient(32),
+		getSem:      make(chan struct{}, 48),
+		putSem:      make(chan struct{}, 24),
+		smallPutSem: make(chan struct{}, 16),
+		stats:       stats,
+		maxRemote:   cfg.maxRemote,
 	}
 	if cfg.readOnly {
 		r.readOnly.Store(true)
@@ -364,32 +395,68 @@ func newRemoteClient(cfg config, stats *cacheStats) *remoteClient {
 	return r
 }
 
-func (r *remoteClient) enabled() bool {
-	return r != nil && r.base != "" && r.token != "" && !r.disabled.Load()
+func (r *remoteClient) configured() bool {
+	return r != nil && r.base != "" && r.token != ""
 }
 
-func (r *remoteClient) noteSuccess() {
-	r.failures.Store(0)
+func (r *remoteClient) getEnabled() bool {
+	return r.configured() && !r.getDisabled.Load()
 }
 
-func (r *remoteClient) noteTransportFailure() {
-	if r.failures.Add(1) >= 5 {
-		r.disabled.Store(true)
+func (r *remoteClient) putEnabled() bool {
+	return r.configured() && !r.putDisabled.Load()
+}
+
+func (r *remoteClient) noteGetSuccess() {
+	r.getFailures.Store(0)
+}
+
+func (r *remoteClient) notePutSuccess() {
+	r.putFailures.Store(0)
+}
+
+func (r *remoteClient) noteGetFailure() {
+	if r.getFailures.Add(1) >= breakerFailureLimit {
+		r.getDisabled.Store(true)
 	}
 }
 
-func (r *remoteClient) noteStatus(status int) {
+func (r *remoteClient) notePutFailure() {
+	if r.putFailures.Add(1) >= breakerFailureLimit {
+		r.putDisabled.Store(true)
+	}
+}
+
+func (r *remoteClient) noteAuthOrThrottle() {
+	r.getDisabled.Store(true)
+	r.putDisabled.Store(true)
+}
+
+func (r *remoteClient) noteGetStatus(status int) {
 	switch {
 	case status == http.StatusUnauthorized || status == http.StatusTooManyRequests:
-		r.disabled.Store(true)
+		r.noteAuthOrThrottle()
 	case status == http.StatusForbidden:
 		r.readOnly.Store(true)
-	case status >= 500:
-		r.noteTransportFailure()
+		r.noteGetFailure()
+	default:
+		r.noteGetFailure()
 	}
 }
 
-func (r *remoteClient) request(ctx context.Context, method, path string, body io.Reader, size int64, outputID []byte, timeNS int64) (*http.Response, error) {
+func (r *remoteClient) notePutStatus(status int) {
+	switch {
+	case status == http.StatusUnauthorized || status == http.StatusTooManyRequests:
+		r.noteAuthOrThrottle()
+	case status == http.StatusForbidden:
+		r.readOnly.Store(true)
+		r.notePutFailure()
+	default:
+		r.notePutFailure()
+	}
+}
+
+func (r *remoteClient) request(ctx context.Context, method, path string, body io.Reader, size int64, outputID []byte, timeNS int64, encoding string) (*http.Response, error) {
 	if method == http.MethodPut && size == 0 {
 		body = http.NoBody
 	}
@@ -398,13 +465,41 @@ func (r *remoteClient) request(ctx context.Context, method, path string, body io
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+r.token)
+	if method == http.MethodGet {
+		req.Header.Set("x-go-accept-encoding", "gzip")
+	}
 	if method == http.MethodPut {
 		req.ContentLength = size
 		req.Header.Set("x-go-output-id", hexKey(outputID))
 		req.Header.Set("x-go-time-ns", strconv.FormatInt(timeNS, 10))
 		req.Header.Set("Content-Type", "application/octet-stream")
+		if encoding != "" {
+			req.Header.Set("x-go-encoding", encoding)
+		}
 	}
-	return r.client.Do(req)
+	if method == http.MethodPut {
+		return r.putClient.Do(req)
+	}
+	return r.getClient.Do(req)
+}
+
+func drainResponse(resp *http.Response) {
+	if resp == nil || resp.Body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+	_ = resp.Body.Close()
+}
+
+func waitRetryBackoff(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 func createTempInL1(l1 string) (*os.File, error) {
@@ -423,8 +518,153 @@ func installOutput(l1, tmp string, outputID []byte) (string, error) {
 	return final, nil
 }
 
+type countingWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
+}
+
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+var gzipWriterPool = sync.Pool{New: func() any {
+	writer, err := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+	if err != nil {
+		panic(err)
+	}
+	return writer
+}}
+
+var gzipReaderPool = sync.Pool{New: func() any { return &gzip.Reader{} }}
+
+type uploadPayload struct {
+	size     int64
+	encoding string
+	open     func() (io.ReadCloser, error)
+	cleanup  func()
+}
+
+func firstError(errs ...error) error {
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func rawUploadPayload(path string, size int64) uploadPayload {
+	return uploadPayload{
+		size: size,
+		open: func() (io.ReadCloser, error) { return os.Open(path) },
+		cleanup: func() {
+		},
+	}
+}
+
+func prepareUploadPayload(l1, path string, size int64) (uploadPayload, error) {
+	raw := rawUploadPayload(path, size)
+	if size < gzipMinBytes {
+		return raw, nil
+	}
+	source, err := os.Open(path)
+	if err != nil {
+		return uploadPayload{}, err
+	}
+
+	var memory *bytes.Buffer
+	var tmp *os.File
+	var destination io.Writer
+	if size <= gzipMemoryMaxBytes {
+		memory = &bytes.Buffer{}
+		memory.Grow(int(size))
+		destination = memory
+	} else {
+		tmp, err = createTempInL1(l1)
+		if err != nil {
+			_ = source.Close()
+			return uploadPayload{}, err
+		}
+		destination = tmp
+	}
+
+	counter := &countingWriter{w: destination}
+	writer := gzipWriterPool.Get().(*gzip.Writer)
+	writer.Reset(counter)
+	_, copyErr := io.Copy(writer, source)
+	gzipCloseErr := writer.Close()
+	writer.Reset(io.Discard)
+	gzipWriterPool.Put(writer)
+	sourceCloseErr := source.Close()
+	var tmpCloseErr error
+	if tmp != nil {
+		tmpCloseErr = tmp.Close()
+	}
+	if err := firstError(copyErr, gzipCloseErr, sourceCloseErr, tmpCloseErr); err != nil {
+		if tmp != nil {
+			_ = os.Remove(tmp.Name())
+		}
+		return uploadPayload{}, err
+	}
+	compressedSize := counter.n
+	if compressedSize >= size {
+		if tmp != nil {
+			_ = os.Remove(tmp.Name())
+		}
+		return raw, nil
+	}
+
+	if memory != nil {
+		compressed := memory.Bytes()
+		return uploadPayload{
+			size:     compressedSize,
+			encoding: "gzip",
+			open: func() (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(compressed)), nil
+			},
+			cleanup: func() {
+			},
+		}, nil
+	}
+	tmpName := tmp.Name()
+	return uploadPayload{
+		size:     compressedSize,
+		encoding: "gzip",
+		open:     func() (io.ReadCloser, error) { return os.Open(tmpName) },
+		cleanup:  func() { _ = os.Remove(tmpName) },
+	}, nil
+}
+
+func (r *remoteClient) getWithRetry(ctx context.Context, path string) (*http.Response, error) {
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt == 1 && !waitRetryBackoff(ctx, getRetryBackoff) {
+			return nil, ctx.Err()
+		}
+		resp, err := r.request(ctx, http.MethodGet, path, nil, 0, nil, 0, "")
+		retryable := err != nil || (resp != nil && resp.StatusCode >= 500)
+		if !retryable || attempt == 1 {
+			return resp, err
+		}
+		drainResponse(resp)
+	}
+	return nil, errors.New("unreachable retry state")
+}
+
 func (r *remoteClient) get(l1 string, actionID []byte) (indexEntry, string, bool) {
-	if !r.enabled() {
+	if !r.getEnabled() {
 		return indexEntry{}, "", false
 	}
 	r.getSem <- struct{}{}
@@ -432,20 +672,26 @@ func (r *remoteClient) get(l1 string, actionID []byte) (indexEntry, string, bool
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
 	defer cancel()
-	resp, err := r.request(ctx, http.MethodGet, "/v1/go/"+hexKey(actionID), nil, 0, nil, 0)
+	resp, err := r.getWithRetry(ctx, "/v1/go/"+hexKey(actionID))
 	if err != nil {
 		r.stats.remoteErrors.Add(1)
-		r.noteTransportFailure()
+		r.noteGetFailure()
 		return indexEntry{}, "", false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
+		r.noteGetSuccess()
 		return indexEntry{}, "", false
 	}
 	if resp.StatusCode != http.StatusOK {
 		r.stats.remoteErrors.Add(1)
-		r.noteStatus(resp.StatusCode)
+		r.noteGetStatus(resp.StatusCode)
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+		return indexEntry{}, "", false
+	}
+	encoding := resp.Header.Get("x-go-encoding")
+	if encoding != "" && encoding != "gzip" {
+		r.stats.remoteErrors.Add(1)
 		return indexEntry{}, "", false
 	}
 	outputID, ok := parseHex64(resp.Header.Get("x-go-output-id"))
@@ -459,8 +705,26 @@ func (r *remoteClient) get(l1 string, actionID []byte) (indexEntry, string, bool
 			timeNS = n
 		}
 	}
+
+	wire := &countingReader{r: resp.Body}
+	var source io.Reader = wire
+	var gzipReader *gzip.Reader
+	if encoding == "gzip" {
+		gzipReader = gzipReaderPool.Get().(*gzip.Reader)
+		if err := gzipReader.Reset(wire); err != nil {
+			gzipReaderPool.Put(gzipReader)
+			r.stats.remoteErrors.Add(1)
+			return indexEntry{}, "", false
+		}
+		source = gzipReader
+	}
+
 	tmp, err := createTempInL1(l1)
 	if err != nil {
+		if gzipReader != nil {
+			_ = gzipReader.Close()
+			gzipReaderPool.Put(gzipReader)
+		}
 		r.stats.remoteErrors.Add(1)
 		return indexEntry{}, "", false
 	}
@@ -472,9 +736,14 @@ func (r *remoteClient) get(l1 string, actionID []byte) (indexEntry, string, bool
 		}
 	}()
 	hash := sha256.New()
-	n, copyErr := io.Copy(io.MultiWriter(tmp, hash), resp.Body)
+	n, copyErr := io.Copy(io.MultiWriter(tmp, hash), source)
+	var gzipCloseErr error
+	if gzipReader != nil {
+		gzipCloseErr = gzipReader.Close()
+		gzipReaderPool.Put(gzipReader)
+	}
 	closeErr := tmp.Close()
-	if copyErr != nil || closeErr != nil {
+	if copyErr != nil || closeErr != nil || gzipCloseErr != nil {
 		r.stats.remoteErrors.Add(1)
 		return indexEntry{}, "", false
 	}
@@ -494,66 +763,103 @@ func (r *remoteClient) get(l1 string, actionID []byte) (indexEntry, string, bool
 	if err := writeIndex(l1, actionID, entry); err != nil {
 		return indexEntry{}, "", false
 	}
-	r.noteSuccess()
+	r.noteGetSuccess()
 	r.stats.remoteHits.Add(1)
 	r.stats.bytesRead.Add(n)
+	r.stats.bytesReadWire.Add(wire.n)
 	r.stats.remoteReadMS.Add(time.Since(start).Milliseconds())
 	return entry, path, true
 }
 
-func (r *remoteClient) put(path string, actionID, outputID []byte, size int64, timeNS int64) {
-	if !r.enabled() || r.readOnly.Load() || size > r.maxRemote {
-		return
+func (r *remoteClient) sendPutWithRetry(ctx context.Context, path string, payload uploadPayload, outputID []byte, timeNS int64) (bool, int64) {
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt == 1 && !waitRetryBackoff(ctx, putRetryBackoff) {
+			r.stats.remoteErrors.Add(1)
+			r.notePutFailure()
+			return false, 0
+		}
+		body, err := payload.open()
+		if err != nil {
+			r.stats.remoteErrors.Add(1)
+			return false, 0
+		}
+		resp, err := r.request(ctx, http.MethodPut, path, body, payload.size, outputID, timeNS, payload.encoding)
+		if err != nil {
+			_ = body.Close()
+			if attempt == 0 {
+				continue
+			}
+			r.stats.remoteErrors.Add(1)
+			r.notePutFailure()
+			return false, 0
+		}
+		status := resp.StatusCode
+		drainResponse(resp)
+		if status >= 200 && status < 300 {
+			r.notePutSuccess()
+			return true, payload.size
+		}
+		if status >= 500 && attempt == 0 {
+			continue
+		}
+		r.stats.remoteErrors.Add(1)
+		r.notePutStatus(status)
+		return false, 0
 	}
-	r.putSem <- struct{}{}
-	defer func() { <-r.putSem }()
-	if !r.enabled() || r.readOnly.Load() {
-		return
+	return false, 0
+}
+
+func (r *remoteClient) put(l1, path string, actionID, outputID []byte, size int64, timeNS int64) (bool, int64) {
+	if !r.putEnabled() || r.readOnly.Load() || size > r.maxRemote {
+		return false, 0
 	}
-	file, err := os.Open(path)
+	sem := r.putSem
+	if size <= smallPutMaxBytes {
+		sem = r.smallPutSem
+	}
+	sem <- struct{}{}
+	defer func() { <-sem }()
+	if !r.putEnabled() || r.readOnly.Load() {
+		return false, 0
+	}
+	payload, err := prepareUploadPayload(l1, path, size)
 	if err != nil {
 		r.stats.remoteErrors.Add(1)
-		return
+		return false, 0
 	}
-	defer file.Close()
+	defer payload.cleanup()
 	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
 	defer cancel()
-	resp, err := r.request(ctx, http.MethodPut, "/v1/go/"+hexKey(actionID), file, size, outputID, timeNS)
-	if err != nil {
-		r.stats.remoteErrors.Add(1)
-		r.noteTransportFailure()
-		return
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		r.noteSuccess()
-		return
-	}
-	r.stats.remoteErrors.Add(1)
-	r.noteStatus(resp.StatusCode)
+	return r.sendPutWithRetry(ctx, "/v1/go/"+hexKey(actionID), payload, outputID, timeNS)
+}
+
+type uploadTask struct {
+	settled atomic.Bool
 }
 
 type cacheServer struct {
-	cfg       config
-	l1        string
-	remote    *remoteClient
-	stats     *cacheStats
-	outMu     sync.Mutex
-	enc       *json.Encoder
-	requests  sync.WaitGroup
-	uploads   sync.WaitGroup
-	closeOnce sync.Once
+	cfg            config
+	l1             string
+	remote         *remoteClient
+	stats          *cacheStats
+	outMu          sync.Mutex
+	enc            *json.Encoder
+	requests       sync.WaitGroup
+	uploads        sync.WaitGroup
+	uploadsMu      sync.Mutex
+	pendingUploads map[*uploadTask]struct{}
+	closeOnce      sync.Once
 }
 
 func newCacheServer(stdout io.Writer, cfg config) *cacheServer {
 	stats := &cacheStats{}
 	return &cacheServer{
-		cfg:    cfg,
-		l1:     cfg.l1Dir,
-		remote: newRemoteClient(cfg, stats),
-		stats:  stats,
-		enc:    json.NewEncoder(stdout),
+		cfg:            cfg,
+		l1:             cfg.l1Dir,
+		remote:         newRemoteClient(cfg, stats),
+		stats:          stats,
+		enc:            json.NewEncoder(stdout),
+		pendingUploads: make(map[*uploadTask]struct{}),
 	}
 }
 
@@ -660,16 +966,46 @@ func (s *cacheServer) finishPut(req cacheRequest, tmp string, size int64) {
 	s.stats.writes.Add(1)
 	s.stats.bytesWritten.Add(size)
 	_ = s.respond(cacheResponse{ID: req.ID, DiskPath: path})
-	if s.remote.enabled() && !s.remote.readOnly.Load() {
+	if s.remote.configured() {
 		if size > s.remote.maxRemote {
 			s.stats.writeSkippedLarge.Add(1)
 		} else {
+			task := &uploadTask{}
 			s.uploads.Add(1)
+			s.uploadsMu.Lock()
+			s.pendingUploads[task] = struct{}{}
+			s.uploadsMu.Unlock()
 			go func() {
 				defer s.uploads.Done()
-				s.remote.put(path, req.ActionID, outputID, size, timeNS)
+				success, wireBytes := s.remote.put(s.l1, path, req.ActionID, outputID, size, timeNS)
+				s.settleUpload(task, success, wireBytes)
 			}()
 		}
+	}
+}
+
+func (s *cacheServer) settleUpload(task *uploadTask, success bool, wireBytes int64) {
+	if task.settled.CompareAndSwap(false, true) {
+		if success {
+			s.stats.remoteWrites.Add(1)
+			s.stats.bytesWrittenWire.Add(wireBytes)
+		} else {
+			s.stats.remoteWritesDropped.Add(1)
+		}
+	}
+	s.uploadsMu.Lock()
+	delete(s.pendingUploads, task)
+	s.uploadsMu.Unlock()
+}
+
+func (s *cacheServer) dropPendingUploads() {
+	s.uploadsMu.Lock()
+	defer s.uploadsMu.Unlock()
+	for task := range s.pendingUploads {
+		if task.settled.CompareAndSwap(false, true) {
+			s.stats.remoteWritesDropped.Add(1)
+		}
+		delete(s.pendingUploads, task)
 	}
 }
 
@@ -686,6 +1022,7 @@ func (s *cacheServer) drainUploads(timeout time.Duration) {
 	select {
 	case <-done:
 	case <-time.After(timeout):
+		s.dropPendingUploads()
 	}
 }
 
@@ -694,15 +1031,19 @@ func (s *cacheServer) writeStats() {
 		return
 	}
 	stats := statsJSON{
-		LocalHits:         s.stats.localHits.Load(),
-		RemoteHits:        s.stats.remoteHits.Load(),
-		Misses:            s.stats.misses.Load(),
-		Writes:            s.stats.writes.Load(),
-		WriteSkippedLarge: s.stats.writeSkippedLarge.Load(),
-		BytesRead:         s.stats.bytesRead.Load(),
-		BytesWritten:      s.stats.bytesWritten.Load(),
-		RemoteErrors:      s.stats.remoteErrors.Load(),
-		RemoteReadMS:      s.stats.remoteReadMS.Load(),
+		LocalHits:           s.stats.localHits.Load(),
+		RemoteHits:          s.stats.remoteHits.Load(),
+		Misses:              s.stats.misses.Load(),
+		Writes:              s.stats.writes.Load(),
+		WriteSkippedLarge:   s.stats.writeSkippedLarge.Load(),
+		BytesRead:           s.stats.bytesRead.Load(),
+		BytesWritten:        s.stats.bytesWritten.Load(),
+		RemoteErrors:        s.stats.remoteErrors.Load(),
+		RemoteReadMS:        s.stats.remoteReadMS.Load(),
+		RemoteWrites:        s.stats.remoteWrites.Load(),
+		RemoteWritesDropped: s.stats.remoteWritesDropped.Load(),
+		BytesReadWire:       s.stats.bytesReadWire.Load(),
+		BytesWrittenWire:    s.stats.bytesWrittenWire.Load(),
 	}
 	data, err := json.Marshal(stats)
 	if err != nil {
@@ -749,6 +1090,7 @@ func (s *cacheServer) serve(in *protocolInput) error {
 		if err == io.EOF {
 			s.requests.Wait()
 			s.drainUploads(s.cfg.closeTimeout)
+			s.writeStats()
 			return nil
 		}
 		if err != nil {

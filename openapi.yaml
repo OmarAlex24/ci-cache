@@ -359,6 +359,15 @@ paths:
         `main` and `main-ro` tiers read `main/<repoId>/go/<actionId>`. The `rama` tier reads
         `ramas/<repoId>/<branchKey>/go/<actionId>` and, if missing, falls back to `main/`.
       security: [{ sessionToken: [] }]
+      parameters:
+        - name: x-go-accept-encoding
+          in: header
+          description: >-
+            Comma-separated object encodings the client accepts (`gzip`, case-insensitive).
+            Objects stored with an encoding not in this list answer 404, so older clients
+            never receive bytes they cannot decode. This is deliberately not HTTP
+            Content-Encoding: intermediaries must not transform the object bytes.
+          schema: { type: string }
       responses:
         "200":
           description: Object body with its output id and optional write time
@@ -370,6 +379,9 @@ paths:
             x-go-time-ns:
               description: Write time as nanoseconds since the Unix epoch
               schema: { type: string, pattern: "^[0-9]{1,20}$" }
+            x-go-encoding:
+              description: Object wire encoding (`gzip` when present; absent means uncompressed)
+              schema: { type: string, enum: [gzip] }
           content:
             application/octet-stream:
               schema: { type: string, contentMediaType: application/octet-stream }
@@ -382,6 +394,11 @@ paths:
       summary: Checks whether a Go build cache object exists (same fallback as GET)
       operationId: goObjectExists
       security: [{ sessionToken: [] }]
+      parameters:
+        - name: x-go-accept-encoding
+          in: header
+          description: Comma-separated object encodings the client accepts (`gzip`, case-insensitive). Encoded objects not accepted answer 404.
+          schema: { type: string }
       responses:
         "200":
           description: Exists; same headers as GET, no body
@@ -389,6 +406,7 @@ paths:
             Content-Length: { schema: { type: integer } }
             x-go-output-id: { schema: { type: string, pattern: "^[0-9a-f]{64}$" } }
             x-go-time-ns: { schema: { type: string, pattern: "^[0-9]{1,20}$" } }
+            x-go-encoding: { schema: { type: string, enum: [gzip] } }
         "400": { description: "Invalid action id" }
         "401": { description: "Missing or invalid token" }
         "429": { description: "Too many requests without a valid credential from this IP" }
@@ -416,6 +434,13 @@ paths:
           in: header
           description: Write time as nanoseconds since the Unix epoch; the Worker supplies one if omitted.
           schema: { type: string, pattern: "^[0-9]{1,20}$" }
+        - name: x-go-encoding
+          in: header
+          description: >-
+            Object wire encoding. Absent or empty means uncompressed; `gzip` (case-insensitive)
+            means the body is a gzip stream whose uncompressed SHA-256 is x-go-output-id. Any
+            other value is a 400. This is deliberately not HTTP Content-Encoding.
+          schema: { type: string, enum: [gzip, ""] }
       requestBody:
         required: true
         content:
