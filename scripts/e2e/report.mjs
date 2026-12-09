@@ -44,6 +44,16 @@ function turboRuns(dir, files, ageSeconds = -5) {
   }
 }
 
+
+/** Installs ci-cache-go stats fixtures and the archive operation ledger in the job. */
+function goAndArchiveFixtures(dir) {
+  const stats = join(dir, "temp/ci-cache/go-stats");
+  mkdirSync(stats, { recursive: true });
+  copyFileSync(join(FIXTURES, "go-stats-1.json"), join(stats, "1.json"));
+  copyFileSync(join(FIXTURES, "go-stats-2.json"), join(stats, "2.json"));
+  copyFileSync(join(FIXTURES, "archives.jsonl"), join(dir, "temp/ci-cache/archives.jsonl"));
+}
+
 async function report(dir, { path, env = {} } = {}) {
   const r = await run("bash", [REPORT], {
     cwd: join(dir, "workspace"),
@@ -81,6 +91,7 @@ try {
   fakeSccache(dir, "sccache-stats.json");
   turboRuns(dir, ["turbo-run-2.json"], 3600); // from before the setup step: ignored
   turboRuns(dir, ["turbo-run-1.json", "turbo-run-3.json"]);
+  goAndArchiveFixtures(dir);
   let r = await report(dir);
   check(r.code === 0, "exits 0");
   check(r.summary.startsWith("### ci-cache\n"), "writes a ci-cache block to the job summary");
@@ -90,6 +101,14 @@ try {
     r.summary.includes("| Turbo | 2 of 4 tasks from cache, 0 of them remote (50.0 %); 2 run(s); 339 ms of task time saved (Turbo's timeSaved, summed over tasks) |"),
     "turbo: only this job's runs (2 of 4 from cache), 166 + 173 ms saved",
   );
+  check(
+    r.summary.includes("| Go | 11 of 14 lookups hit (78.6 %): 6 local, 5 remote, 3 misses; 15.0 MiB read, 6.0 MiB written in 5 writes; 1.2 s reading remote hits, 1 writes skipped over the size cap, 1 remote errors |"),
+    "go: aggregated hits, bytes, time, skipped writes and remote errors",
+  );
+  check(
+    r.summary.includes("| Archives | 1 exact, 1 prefix, 1 misses; restored 15.0 MiB in 2.0 s; 1 save(s) (2.0 MiB in 700 ms); source tier(s): branch+main |"),
+    "archives: exact/prefix/misses, restored bytes, wall time, saves and source tiers",
+  );
   check(r.summary.includes("**2 line(s) that enter the cache keys differ"), "fingerprint mismatch with the number of lines");
   check(!r.summary.includes("/tmp/sccache") && !r.out.includes("Local disk"), "never prints sccache's cache location");
   check(r.stdout.split("\n").every((l) => l === "" || l.startsWith("ci-cache report: ")), "every log line is prefixed (no workflow commands)");
@@ -98,8 +117,10 @@ try {
   dir = job("no-jq", { session: { tier: "rama", branch: "feature/x" }, fingerprint: "status=match\nkeys=0\n" });
   fakeSccache(dir, "sccache-stats.json");
   turboRuns(dir, ["turbo-run-1.json", "turbo-run-3.json"]);
+  goAndArchiveFixtures(dir);
   r = await report(dir, { path: await pathWithoutJq(dir) });
   check(r.code === 0 && r.summary.includes("1 hits, 2 misses (33.3 % hit rate)") && r.summary.includes("2 of 4 tasks from cache") && r.summary.includes("339 ms of task time saved"), "same numbers without jq");
+  check(r.summary.includes("11 of 14 lookups hit (78.6 %)") && r.summary.includes("1 exact, 1 prefix, 1 misses"), "same Go and archive numbers without jq");
   check(r.summary.includes("matches the sandbox's"), "fingerprint match");
 
   console.log("2b. a warm sccache: the time-saved estimate, with and without jq");

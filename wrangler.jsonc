@@ -6,6 +6,8 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-08-15",
   "observability": { "enabled": true },
+  // Storage snapshot and archive-generation pruning every 6 hours.
+  "triggers": { "crons": ["0 */6 * * *"] },
   // Bucket with the weur location hint: Boat's runners and sandboxes are at OVH in France
   // and Poland. The first one (`ci-cache`, no hint) landed in WNAM and every R2 read took
   // ~180 ms from Europe. The hint can only be given when the bucket is created.
@@ -40,8 +42,11 @@
     // Archives at most this size use one PUT (32 MiB), clamped to MAX_ARTIFACT_BYTES.
     "ARCHIVE_SINGLE_MAX_BYTES": "33554432",
     "METRICS_DATASET": "ci_cache",
-    // /v1/stats/branches flags reuseAlert if the sandbox wrote at least this many and CI hit none.
+    // /v1/stats/branches flags a per-protocol reuseAlert if the sandbox wrote at least this many and CI hit none of that protocol.
     "REUSE_ALERT_MIN_WRITES": "20",
+    // Archive generations kept per key family: main/, then branch tiers. 0 disables pruning there.
+    "ARCHIVE_KEEP_GENERATIONS_MAIN": "3",
+    "ARCHIVE_KEEP_GENERATIONS_BRANCH": "2",
     // "false" turns off the rate limit on failed credentials (the number is in `ratelimits`).
     "RATE_LIMIT_BAD_CREDENTIALS": "true"
   }

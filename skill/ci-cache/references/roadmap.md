@@ -29,20 +29,6 @@ binary when the same binary has already passed. The design:
 
 ## Smaller items
 
-- **A fingerprint diff on the server**: explain *why* the cache missed
-  (which input differed) in `/v1/stats/branches`, next to `reuseAlert`.
-  Today the setup action does it per run (`/v1/fingerprint` plus
-  `setup/fingerprint-compare.sh`), and `scripts/fingerprint-diff.sh` by hand.
-- **Go through `GOCACHEPROG`**: a Go cache program speaking to the Worker,
-  so `go build` and `go test` share the tiers. Until then, use `setup-go`'s
-  Actions cache.
-- **Temporary Docker credentials**: short-lived credentials so BuildKit
-  could read and write the R2 tiers (a registry or S3-style cache) instead
-  of the Actions cache, with the same tier rules.
-- **The toolchain rename in `ci-cache-env.sh`**: CI renames the image's
-  `stable` to the pinned name when they are the same release (`rust.md`).
-  Sandboxes don't run that step, so each one downloads the pin once, the
-  first time `cargo` runs in the repo. `ci-cache-env.sh` calls neither
-  rustc nor cargo, so it could do the same rename before the agent's first
-  build. Not tried yet: check that the sandbox user can write the image's
-  toolchains directory.
+- **Native OCI v2 BuildKit cache in R2**: short-lived credentials and the registry-facing
+  pieces that would let BuildKit read and write the same R2 tiers instead of the Actions
+  cache, with the same tier rules. Today Docker layers stay on BuildKit `type=gha`.

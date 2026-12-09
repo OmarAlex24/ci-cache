@@ -111,11 +111,11 @@ describe("Analytics Engine SQL", () => {
   it("branches: only the rama (branch) tier, by branch, kind, result and writer-kind", () => {
     expect(branchesSql("ci_cache", 4242, "30d")).toBe(
       [
-        "SELECT blob7 AS branch, blob3 AS kind, blob5 AS result, blob6 AS writer_kind,",
+        "SELECT blob7 AS branch, blob3 AS kind, blob4 AS protocol, blob5 AS result, blob6 AS writer_kind,",
         "  SUM(_sample_interval) AS requests",
         "FROM ci_cache",
         "WHERE index1 = '4242' AND timestamp > NOW() - INTERVAL '30' DAY AND blob2 = 'rama'",
-        "GROUP BY branch, kind, result, writer_kind",
+        "GROUP BY branch, kind, protocol, result, writer_kind",
         "ORDER BY branch",
         "LIMIT 10000",
         "FORMAT JSON",
@@ -155,21 +155,22 @@ describe("response shape", () => {
   it("shapeBranches flags reuseAlert when the sandbox wrote ≥ N and CI hit none of them", () => {
     const branches = shapeBranches(
       [
-        { branch: "feature/ok", kind: "sandbox", result: "write", writer_kind: "sandbox", requests: 10 },
-        { branch: "feature/ok", kind: "ci", result: "hit", writer_kind: "sandbox", requests: 7 },
-        { branch: "feature/ok", kind: "ci", result: "miss", writer_kind: "", requests: 3 },
-        { branch: "feature/bad", kind: "sandbox", result: "write", writer_kind: "sandbox", requests: "12" },
-        { branch: "feature/bad", kind: "ci", result: "hit-main", writer_kind: "ci", requests: 4 },
-        { branch: "feature/bad", kind: "ci", result: "miss", writer_kind: "", requests: 12 },
-        { branch: "feature/few", kind: "sandbox", result: "write", writer_kind: "sandbox", requests: 2 },
+        { branch: "feature/ok", kind: "sandbox", protocol: "sccache", result: "write", writer_kind: "sandbox", requests: 10 },
+        { branch: "feature/ok", kind: "ci", protocol: "sccache", result: "hit", writer_kind: "sandbox", requests: 7 },
+        { branch: "feature/ok", kind: "ci", protocol: "sccache", result: "miss", writer_kind: "", requests: 3 },
+        { branch: "feature/bad", kind: "sandbox", protocol: "sccache", result: "write", writer_kind: "sandbox", requests: "12" },
+        { branch: "feature/bad", kind: "ci", protocol: "sccache", result: "hit-main", writer_kind: "ci", requests: 4 },
+        { branch: "feature/bad", kind: "ci", protocol: "sccache", result: "miss", writer_kind: "", requests: 12 },
+        { branch: "feature/few", kind: "sandbox", protocol: "sccache", result: "write", writer_kind: "sandbox", requests: 2 },
       ],
       3,
     );
-    expect(branches).toEqual([
-      { branch: "feature/bad", sandboxWrites: 12, ciReads: 16, ciHits: 4, ciHitsOnSandboxObjects: 0, reuseAlert: true },
-      { branch: "feature/ok", sandboxWrites: 10, ciReads: 10, ciHits: 7, ciHitsOnSandboxObjects: 7, reuseAlert: false },
-      { branch: "feature/few", sandboxWrites: 2, ciReads: 0, ciHits: 0, ciHitsOnSandboxObjects: 0, reuseAlert: false },
+    expect(branches.map((branch) => [branch.branch, branch.sandboxWrites, branch.ciReads, branch.ciHits, branch.ciHitsOnSandboxObjects, branch.reuseAlert])).toEqual([
+      ["feature/bad", 12, 16, 4, 0, true],
+      ["feature/ok", 10, 10, 7, 7, false],
+      ["feature/few", 2, 0, 0, 0, false],
     ]);
+    expect(branches[1]?.byProtocol.sccache).toMatchObject({ sandboxWrites: 10, ciHitsOnSandboxObjects: 7, reuseAlert: false });
   });
 });
 

@@ -755,14 +755,20 @@ paths:
       operationId: getBranchStats
       description: |
         Per branch (`rama` tier only): sandbox writes, CI reads and hits, and CI hits on
-        objects the sandbox wrote. `reuseAlert` is `true` when the sandbox wrote at least
-        `REUSE_ALERT_MIN_WRITES` objects and CI hit none of them: it almost always means
-        something differs between the sandbox and CI (checkout path, toolchain, flags).
-        See `scripts/cache-fingerprint.sh`.
+        objects the sandbox wrote, broken down by protocol. `reuseAlert` is `true` when
+        any protocol wrote at least `REUSE_ALERT_MIN_WRITES` objects and CI hit none of
+        them: one archive hit cannot hide missed Rust or Go compilations. With
+        `includeDiff=true`, the first ten alert branches also carry a server-side diff of
+        the sandbox and CI fingerprints, with secret-looking values redacted. See
+        `scripts/cache-fingerprint.sh`.
       security: [{ statsKey: [] }]
       parameters:
         - $ref: "#/components/parameters/Repo"
         - $ref: "#/components/parameters/Range"
+        - name: includeDiff
+          in: query
+          description: Include sandbox-vs-CI fingerprint diffs on up to ten alert branches.
+          schema: { type: boolean, default: false }
       responses:
         "200":
           description: Per-branch metrics
@@ -780,6 +786,34 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
+        "502": { $ref: "#/components/responses/AnalyticsUnavailable" }
+        "503": { $ref: "#/components/responses/MetricsNotConfigured" }
+
+  /v1/stats/storage:
+    get:
+      tags: [metrics]
+      summary: Exact R2 storage by repository, tier and protocol
+      operationId: getStorageStats
+      description: |
+        Reads the exact snapshot written by the six-hour storage cron. The snapshot is
+        built from R2 object inventory (not sampled Analytics Engine rows), and the same
+        cron prunes superseded archive generations without deleting a blob still referenced
+        by a surviving key. If no snapshot exists yet, the endpoint falls back to an
+        Analytics Engine write-bytes estimate (`ae_estimate`) when AE is configured, or to
+        an empty successful response (`empty`) when it is not. A key with `repoIds` only
+        sees those repos (it filters; no 403).
+      security: [{ statsKey: [] }]
+      responses:
+        "200":
+          description: Storage snapshot, estimate, or empty fallback
+          headers:
+            Cache-Control:
+              schema: { const: no-store }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StorageResponse" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
         "502": { $ref: "#/components/responses/AnalyticsUnavailable" }
         "503": { $ref: "#/components/responses/MetricsNotConfigured" }
 
@@ -1143,16 +1177,45 @@ components:
             sccache: { $ref: "#/components/schemas/Counters" }
             go: { $ref: "#/components/schemas/Counters" }
             archive: { $ref: "#/components/schemas/Counters" }
-    BranchStats:
+    BranchProtocolStats:
       type: object
-      required: [branch, sandboxWrites, ciReads, ciHits, ciHitsOnSandboxObjects, reuseAlert]
+      required: [sandboxWrites, ciReads, ciHits, ciHitsOnSandboxObjects, reuseAlert]
       properties:
-        branch: { type: string }
-        sandboxWrites: { type: number, description: "Objects the sandbox wrote on the branch" }
+        sandboxWrites: { type: number, description: "Objects the sandbox wrote on the branch with this protocol" }
         ciReads: { type: number, description: "CI reads on the branch (hits + misses)" }
         ciHits: { type: number, description: "CI hits (from the branch or from main/)" }
-        ciHitsOnSandboxObjects: { type: number, description: "CI hits on objects the sandbox wrote" }
+        ciHitsOnSandboxObjects: { type: number, description: "CI hits on objects the sandbox wrote with this protocol" }
         reuseAlert: { type: boolean }
+    FingerprintDiffEntry:
+      type: object
+      required: [class, item, sandbox, ci]
+      properties:
+        class: { type: string, enum: [KEY, check, info], description: "KEY lines enter cache keys for the active stack" }
+        item: { type: string, description: "Normalized fingerprint item, section|label" }
+        sandbox: { type: string, description: "Sandbox value, redacted when needed; (missing) if absent" }
+        ci: { type: string, description: "CI value, redacted when needed; (missing) if absent" }
+    BranchStats:
+      type: object
+      required: [branch, sandboxWrites, ciReads, ciHits, ciHitsOnSandboxObjects, reuseAlert, byProtocol]
+      properties:
+        branch: { type: string }
+        sandboxWrites: { type: number, description: "Objects the sandbox wrote on the branch, all protocols" }
+        ciReads: { type: number, description: "CI reads on the branch (hits + misses), all protocols" }
+        ciHits: { type: number, description: "CI hits (from the branch or from main/), all protocols" }
+        ciHitsOnSandboxObjects: { type: number, description: "CI hits on objects the sandbox wrote, all protocols" }
+        reuseAlert: { type: boolean, description: "True when any protocol's per-protocol alert is true" }
+        byProtocol:
+          type: object
+          required: [turbo, sccache, go, archive]
+          properties:
+            turbo: { $ref: "#/components/schemas/BranchProtocolStats" }
+            sccache: { $ref: "#/components/schemas/BranchProtocolStats" }
+            go: { $ref: "#/components/schemas/BranchProtocolStats" }
+            archive: { $ref: "#/components/schemas/BranchProtocolStats" }
+        fingerprintDiff:
+          type: [array, "null"]
+          description: "Present only with includeDiff=true; null when either fingerprint is missing"
+          items: { $ref: "#/components/schemas/FingerprintDiffEntry" }
     BranchesResponse:
       type: object
       required: [repoId, range, generatedAt, reuseAlertMinWrites, branches]
@@ -1165,6 +1228,56 @@ components:
           type: array
           description: Sorted by sandbox writes, highest first
           items: { $ref: "#/components/schemas/BranchStats" }
+    StorageTotals:
+      type: object
+      required: [bytes, objects]
+      properties:
+        bytes: { type: number, minimum: 0 }
+        objects: { type: number, minimum: 0 }
+    StorageRepoStats:
+      type: object
+      required: [repoId, repo, totalBytes, totalObjects, main, rama, activeBranches, byProtocol]
+      properties:
+        repoId: { type: integer }
+        repo: { type: [string, "null"], examples: [acme/widgets] }
+        totalBytes: { type: number, minimum: 0 }
+        totalObjects: { type: number, minimum: 0 }
+        main: { $ref: "#/components/schemas/StorageTotals" }
+        rama:
+          type: object
+          required: [bytes, objects, branches]
+          properties:
+            bytes: { type: number, minimum: 0 }
+            objects: { type: number, minimum: 0 }
+            branches: { type: integer, minimum: 0 }
+        activeBranches: { type: integer, minimum: 0, description: "Branch-key prefixes with at least one object" }
+        byProtocol:
+          type: object
+          required: [turbo, sccache, go, archive, fingerprint]
+          properties:
+            turbo: { $ref: "#/components/schemas/StorageTotals" }
+            sccache: { $ref: "#/components/schemas/StorageTotals" }
+            go: { $ref: "#/components/schemas/StorageTotals" }
+            archive: { $ref: "#/components/schemas/StorageTotals" }
+            fingerprint: { $ref: "#/components/schemas/StorageTotals" }
+    StorageResponse:
+      type: object
+      required: [generatedAt, source, bucketBilledBytes, repos]
+      properties:
+        generatedAt: { type: string, format: date-time }
+        source: { type: string, enum: [r2_snapshot, ae_estimate, empty] }
+        bucketBilledBytes:
+          type: [number, "null"]
+          description: Reserved for Cloudflare billing inventory; null today
+        pruned:
+          type: object
+          properties:
+            keys: { type: number, minimum: 0 }
+            blobs: { type: number, minimum: 0 }
+            bytes: { type: number, minimum: 0 }
+        repos:
+          type: array
+          items: { $ref: "#/components/schemas/StorageRepoStats" }
     RepoStats:
       type: object
       required: [repoId, repo, lastSeenAt, totals, reuseAlerts]

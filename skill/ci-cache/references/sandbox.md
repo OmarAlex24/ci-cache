@@ -6,7 +6,7 @@ the cache for its PR. This page is about that side.
 **Any provider** needs the same things: `CI_CACHE_URL` and
 `CI_CACHE_SANDBOX_KEY` in the sandbox's environment (a key per provider:
 `mint-sandbox-key.sh <repo> <label>`, `keys.md`), the client installed with
-the engine's `scripts/install-sandbox.sh --ref <sha> [--rust]` (pinned,
+the engine's `scripts/install-sandbox.sh --ref <sha> [--rust] [--go]` (pinned,
 SHA-256 checked; the engine README's "Sandboxes"), the repo cloned at the
 path CI mounts (`/home/user/<repo>`, or the action's `workdir-path`), and one
 first `bash ~/.ci-cache/ci-cache-env.sh && source ~/.ci-cache.env` in the repo.
@@ -169,8 +169,8 @@ The robust wiring is on whatever launches the agent, not in the repo:
 BASH_ENV=$HOME/.ci-cache/ci-cache-hook.sh
 ```
 
-In T3 Code on Boat, use t3-boat-sentinel's per-project `bashEnv` field once it
-ships. Bash sources the hook before every non-interactive `bash -c`. The hook is
+In T3 Code on Boat, use t3-boat-sentinel's per-project `ciCache: true` integration and
+`bashEnv` field. Bash sources the hook before every non-interactive `bash -c`. The hook is
 silent, preserves the command's exit status and shell options, serializes renewal
 with `~/.ci-cache.env.lock`, caps it at 5 s and backs off for 5 min after a
 failure (`~/.ci-cache.env.hook-backoff`); redacted diagnostics go to the 16
@@ -186,6 +186,9 @@ a laptop:
   ```
   bash ~/.ci-cache/install-sccache.sh && bash ~/.ci-cache/ci-cache-env.sh
   ```
+  Go repos use `bash ~/.ci-cache/install-gocache.sh` when the installer delivered it,
+  then the same `ci-cache-env.sh` session. Archive restores can use the installed
+  `ci-cache-archive` CLI without a separate action.
   Without a launcher `BASH_ENV`, then `source ~/.ci-cache.env` in every shell
   that runs cargo. Agent shells don't keep exports between calls. It also says
   not to override `RUSTFLAGS` or `CARGO_*`: the environment already matches CI.
@@ -206,6 +209,7 @@ In the sandbox, from the repo directory:
 ```bash
 cd /home/user/<repo>
 bash ~/.ci-cache/install-sccache.sh        # Rust repos; a no-op once installed
+bash ~/.ci-cache/install-gocache.sh        # Go repos, when delivered; a no-op once installed
 bash ~/.ci-cache/ci-cache-env.sh && source ~/.ci-cache.env
 ```
 

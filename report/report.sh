@@ -98,6 +98,64 @@ percent() { # <part> <total>
   awk -v p="$1" -v t="$2" 'BEGIN { if (t > 0) printf "%.1f %%", 100 * p / t; else printf "n/a" }'
 }
 
+
+# `local_hits remote_hits misses writes skipped_large bytes_read bytes_written remote_errors remote_read_ms`
+# summed over the ci-cache-go stats files ($RUNNER_TEMP/ci-cache/go-stats/*.json).
+go_counts() { # <json files...>
+  if command -v jq >/dev/null 2>&1; then
+    jq -rs 'def total($f): [.[].[$f]? // 0] | add // 0;
+      [total("local_hits"), total("remote_hits"), total("misses"), total("writes"), total("write_skipped_large"),
+       total("bytes_read"), total("bytes_written"), total("remote_errors"), total("remote_read_ms")] | @tsv' "$@"
+  else
+    python3 -c '
+import json, sys
+rows = [json.load(open(f)) for f in sys.argv[1:]]
+def total(name): return sum(int(r.get(name) or 0) for r in rows)
+print(*(total(n) for n in ("local_hits", "remote_hits", "misses", "writes", "write_skipped_large", "bytes_read", "bytes_written", "remote_errors", "remote_read_ms")), sep="\t")' "$@"
+  fi
+}
+
+# `exact prefix misses lookup_only errors restore_bytes restore_ms save_count save_bytes save_ms tiers`
+# summed over $RUNNER_TEMP/ci-cache/archives.jsonl.
+archive_counts() { # <jsonl file>
+  if command -v jq >/dev/null 2>&1; then
+    jq -rs 'def hits: map(select(.action == "restore" and (.status == "restored" or .status == "lookup")));
+      [(hits | map(select(.exactMatch == true)) | length), (hits | map(select(.exactMatch != true)) | length),
+       (map(select(.action == "restore" and .status == "miss")) | length),
+       (map(select(.action == "restore" and .status == "lookup")) | length),
+       (map(select(.status == "error")) | length),
+       (map(select(.action == "restore" and .status == "restored") | .bytes // 0) | add // 0),
+       (map(select(.action == "restore") | .durationMs // 0) | add // 0),
+       (map(select(.action == "save")) | length),
+       (map(select(.action == "save") | .bytes // 0) | add // 0),
+       (map(select(.action == "save") | .durationMs // 0) | add // 0),
+       ([hits[].tier? | select(. != "")] | unique | join("+"))] | @tsv' "$1"
+  else
+    python3 -c '
+import json, sys
+rows = [json.loads(line) for line in open(sys.argv[1]) if line.strip()]
+hits = [r for r in rows if r.get("action") == "restore" and r.get("status") in ("restored", "lookup")]
+restores = [r for r in rows if r.get("action") == "restore"]
+saves = [r for r in rows if r.get("action") == "save"]
+print(sum(1 for r in hits if r.get("exactMatch") is True), sum(1 for r in hits if r.get("exactMatch") is not True),
+      sum(1 for r in restores if r.get("status") == "miss"), sum(1 for r in restores if r.get("status") == "lookup"),
+      sum(1 for r in rows if r.get("status") == "error"),
+      sum(int(r.get("bytes") or 0) for r in restores if r.get("status") == "restored"),
+      sum(int(r.get("durationMs") or 0) for r in restores), len(saves),
+      sum(int(r.get("bytes") or 0) for r in saves), sum(int(r.get("durationMs") or 0) for r in saves),
+      "+".join(sorted({str(r.get("tier")) for r in hits if r.get("tier")})), sep="\t")' "$1"
+  fi
+}
+
+# Bytes as KiB/MiB/GiB, compactly.
+bytes_human() { # <bytes>
+  awk -v b="$1" 'BEGIN {
+    if (b >= 1073741824) printf "%.1f GiB", b / 1073741824
+    else if (b >= 1048576) printf "%.1f MiB", b / 1048576
+    else if (b >= 1024) printf "%.1f KiB", b / 1024
+    else printf "%d B", b }'
+}
+
 # --- session -------------------------------------------------------------------------
 tier=${INPUT_TIER:-$(state_value "$state/session" tier)}
 branch=${INPUT_BRANCH:-$(state_value "$state/session" branch)}
@@ -151,6 +209,59 @@ if ((${#runs[@]} > 0)); then
   fi
 fi
 
+
+# --- go --------------------------------------------------------------------------------
+go_row="no ci-cache-go stats files found (GOCACHEPROG was not set, or no go command ran)"
+go_files=()
+while IFS= read -r file; do go_files+=("$file"); done < <(find "$state/go-stats" -maxdepth 1 -type f -name '*.json' 2>/dev/null | sort)
+if ((${#go_files[@]} > 0)); then
+  if counts=$(go_counts "${go_files[@]}" 2>/dev/null) && [[ -n $counts ]]; then
+    IFS=$'\t' read -r local_hits remote_hits misses writes skipped_large bytes_read bytes_written remote_errors remote_read_ms <<<"$counts"
+    lookups=$((local_hits + remote_hits + misses))
+    if ((lookups == 0)); then
+      go_row="no Go cache lookups in ${#go_files[@]} process(es)"
+    else
+      hits=$((local_hits + remote_hits))
+      go_row="$hits of $lookups lookups hit ($(percent "$hits" "$lookups")): $local_hits local, $remote_hits remote, $misses misses; $(bytes_human "$bytes_read") read, $(bytes_human "$bytes_written") written in $writes writes"
+      details=()
+      ((remote_read_ms > 0)) && details+=("$(duration "$remote_read_ms") reading remote hits")
+      ((skipped_large > 0)) && details+=("$skipped_large writes skipped over the size cap")
+      ((remote_errors > 0)) && details+=("$remote_errors remote errors")
+      if ((${#details[@]} > 0)); then
+        joined_details=$(printf '%s, ' "${details[@]}")
+        go_row+="; ${joined_details%, }"
+      fi
+    fi
+  else
+    go_row="could not read the ci-cache-go stats files"
+  fi
+elif [[ -n ${GOCACHEPROG:-} ]]; then
+  go_row="GOCACHEPROG is set, but no ci-cache-go stats files exist yet"
+fi
+
+# --- archives ---------------------------------------------------------------------------
+archives_row="no archive cache operations in this job"
+archives_log="$state/archives.jsonl"
+if [[ -s $archives_log ]]; then
+  if counts=$(archive_counts "$archives_log" 2>/dev/null) && [[ -n $counts ]]; then
+    IFS=$'\t' read -r exact prefix misses lookup_only errors restore_bytes restore_ms save_count save_bytes save_ms tiers <<<"$counts"
+    parts=("$exact exact")
+    ((prefix > 0)) && parts+=("$prefix prefix")
+    ((lookup_only > 0)) && parts+=("$lookup_only lookup-only")
+    parts+=("$misses misses")
+    ((errors > 0)) && parts+=("$errors errors")
+    joined_parts=$(printf '%s, ' "${parts[@]}")
+    archives_row="${joined_parts%, }"
+    ((restore_bytes > 0)) && archives_row+="; restored $(bytes_human "$restore_bytes") in $(duration "$restore_ms")"
+    if ((save_count > 0)); then
+      archives_row+="; $save_count save(s) ($(bytes_human "$save_bytes") in $(duration "$save_ms"))"
+    fi
+    [[ -n $tiers ]] && archives_row+="; source tier(s): $tiers"
+  else
+    archives_row="could not read archives.jsonl"
+  fi
+fi
+
 # --- fingerprint -----------------------------------------------------------------------
 status=$(state_value "$state/fingerprint-compare" status)
 keys=$(state_value "$state/fingerprint-compare" keys)
@@ -171,6 +282,8 @@ table=$(
   echo "| Session | $session_row |"
   echo "| sccache | $sccache_row |"
   echo "| Turbo | $turbo_row |"
+  echo "| Go | $go_row |"
+  echo "| Archives | $archives_row |"
   echo "| Fingerprint vs sandbox | $fingerprint_row |"
   echo
 )

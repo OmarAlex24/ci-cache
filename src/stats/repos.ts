@@ -24,11 +24,11 @@ export function reposSql(dataset: string, range: Range, repoIds?: readonly numbe
 /** The same as branchesSql, for every repo at once. */
 export function repoBranchesSql(dataset: string, range: Range, repoIds?: readonly number[]): string {
   return [
-    `SELECT ${COLUMNS.repoId} AS repo_id, ${COLUMNS.branch} AS branch, ${COLUMNS.kind} AS kind, ${COLUMNS.result} AS result, ${COLUMNS.writerKind} AS writer_kind,`,
+    `SELECT ${COLUMNS.repoId} AS repo_id, ${COLUMNS.branch} AS branch, ${COLUMNS.kind} AS kind, ${COLUMNS.protocol} AS protocol, ${COLUMNS.result} AS result, ${COLUMNS.writerKind} AS writer_kind,`,
     `  SUM(_sample_interval) AS requests`,
     `FROM ${dataset}`,
     `WHERE ${since(range)}${repoFilter(repoIds)} AND ${COLUMNS.tier} = 'rama'`,
-    `GROUP BY repo_id, branch, kind, result, writer_kind`,
+    `GROUP BY repo_id, branch, kind, protocol, result, writer_kind`,
     `LIMIT 10000`,
     `FORMAT JSON`,
   ].join("\n");

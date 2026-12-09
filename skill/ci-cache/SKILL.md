@@ -1,6 +1,6 @@
 ---
 name: ci-cache
-description: Onboard a repo onto a ci-cache engine (a Cloudflare Worker on R2 serving a Turbo remote cache and an sccache WebDAV backend; a main/ tier written only by CI on main, per-branch tiers shared by PR CI and agents' sandboxes from any provider) and get the most out of it. It audits stacks and caches, wires Rust (sccache, the build-path bind mount, rust-cache order), Turbo and Docker (BuildKit type=gha) into GitHub Actions, connects sandboxes (pinned installer, keys minted without printing them, a Boat recipe), checks sandbox vs CI cache-key parity, adds the job summary report, deploys an instance with bootstrap.sh, reads /v1/stats and measures the gain. Use it when the user mentions ci-cache, sccache or RUSTC_WRAPPER, a remote compile cache, Turbo remote cache or TURBO_TOKEN, Swatinem/rust-cache, Docker layer caching in CI, cache hit rate or misses, a sandbox build CI did not reuse, a cache key mismatch, reuseAlert, the 10 GB Actions cache limit, or making CI faster with caching, even if they never say ci-cache.
+description: Onboard a repo onto a ci-cache engine (a Cloudflare Worker on R2 serving Turbo, sccache/WebDAV, Go GOCACHEPROG and portable archive caches; a main/ tier written only by CI on main, per-branch tiers shared by PR CI and agents' sandboxes from any provider) and get the most out of it. It audits stacks and caches, wires Rust (sccache, the build-path bind mount, rust-cache order), Turbo, Go (`GOCACHEPROG`), portable archives and Docker (BuildKit type=gha) into GitHub Actions, connects sandboxes (pinned installer, keys minted without printing them, a Boat recipe), checks sandbox vs CI cache-key parity, adds the job summary report, deploys an instance with bootstrap.sh, reads /v1/stats and measures the gain. Use it when the user mentions ci-cache, sccache or RUSTC_WRAPPER, a remote compile cache, Turbo remote cache or TURBO_TOKEN, Swatinem/rust-cache, Docker layer caching in CI, cache hit rate or misses, a sandbox build CI did not reuse, a cache key mismatch, reuseAlert, the 10 GB Actions cache limit, or making CI faster with caching, even if they never say ci-cache.
 ---
 
 # CI cache (ci-cache engine)
@@ -29,7 +29,7 @@ getting that parity and proving it with numbers.
 | `scripts/mint-sandbox-key.sh` | Mint a sandbox key (one per repo and label: a provider or machine pool) and merge it into the local key files without printing it. |
 | `scripts/connect-sandbox.sh` | Boat only: wire a repo's Boat environment (both variables from stdin, `ci-cache-env.sh`, `ci-cache-hook.sh`, `cache-fingerprint.sh` and the sccache installer as secret files, `boat env upgrade`). Names only, `--dry-run`. Other providers use the engine's `scripts/install-sandbox.sh`. |
 | `scripts/fingerprint-diff.sh` | Diff two cache fingerprints by hand; flags the lines that break keys. The setup action already does this on every branch-tier job. |
-| `scripts/cache-stats.sh` | Read `/v1/stats` and `/v1/stats/branches` (sandbox→CI reuse per branch). |
+| `scripts/cache-stats.sh` | Read `/v1/stats`, `/v1/stats/branches` (`includeDiff`) and, with `--storage`, `/v1/stats/storage`. |
 | `scripts/job-durations.sh` | First-attempt job durations from the jobs API, with the median; `--compare <date or commit>` prints a before/after markdown table. Identical copy of the engine's. |
 | `scripts/machine-class.sh` | iowait and steal of a run from boated-ci's machine samples: classifies the run as `fast` or `slow-io`. |
 | `templates/cached-job.yml` | One job wired for Rust + Turbo + Docker (actionlint-clean). Start from it. |
@@ -184,6 +184,11 @@ Then follow the guide for each stack:
   - pin the toolchain to the release the runner image ships, and rename
     the image's `stable` to the pinned name before any rustup call;
   - set `SCCACHE_IDLE_TIMEOUT: "0"` and add a stats step at the end.
+- **Go** (`references/go.md`): enable `gocache: "true"` and keep Go version,
+  `GOFLAGS`, CGO and `-trimpath` parity between CI and sandboxes.
+- **Archives** (`references/archives.md`): use `ci-cache/cache` for large portable
+  install/tool archives (`GOMODCACHE`, Playwright, pnpm/uv, DuckDB), with explicit
+  key/restore-key design.
 - **Turbo** (`references/turbo.md`): delete the Vercel `TURBO_TOKEN` and
   `TURBO_TEAM` from `env:`, check that `TURBO_API` points at the Worker, and
   check `turbo.json`'s env and signature settings.
@@ -195,7 +200,7 @@ Then follow the guide for each stack:
   - before narrowing a `COPY`, count the recompiles it would have saved,
     and prove that the new image equals the old one.
 
-`templates/cached-job.yml` puts all three together.
+`templates/cached-job.yml` puts Rust, Turbo and Docker together; add Go and archive wiring from their references.
 
 ### 4. Sandbox wiring
 Skip this without agents' sandboxes. A sandbox writes to the cache only if
@@ -216,8 +221,8 @@ its agent opens a session; no provider runs it for you. Wire both ends:
    `CARGO_TERM_COLOR`.
 5. **The shell hook.** If the agent launcher can set environment variables on
    the agent process, give it `BASH_ENV=$HOME/.ci-cache/ci-cache-hook.sh`
-   (in T3 Code on Boat, t3-boat-sentinel's per-project `bashEnv` field once
-   that field ships). Every fresh non-interactive bash then loads the session
+   (in T3 Code on Boat, t3-boat-sentinel's per-project `ciCache: true` and
+   `bashEnv` fields). Every fresh non-interactive bash then loads the session
    silently and renews it with a lock, a 5 s cap and a 5 min failure backoff.
    The first session still comes from running `ci-cache-env.sh` once in the repo.
 6. **The agent guide.** In the repo's `AGENTS.md`/`CLAUDE.md`, a few lines:
@@ -251,7 +256,7 @@ template. → `references/sandbox.md`.
   why it skipped the mount, if it did).
 - Read the report's table in the job summary: sccache hit rate and the
   estimated compile time saved, Turbo tasks from cache and their time saved,
-  fingerprint result.
+  fingerprint result, plus Go and archive rows when those caches ran.
 - Read `scripts/cache-stats.sh <owner/repo>`: per branch,
   `ciHitsOnSandboxObjects / sandboxWrites`.
 
@@ -292,7 +297,8 @@ template. → `references/sandbox.md`.
       in `sccache --show-stats`.
 - [ ] Sandbox→PR: after a sandbox build on the PR's branch,
       `/v1/stats/branches` shows `ciHitsOnSandboxObjects` close to
-      `sandboxWrites`, and `reuseAlert: false`.
+      `sandboxWrites`, and `reuseAlert: false` for every protocol (`includeDiff`
+      explains any remaining alert).
 - [ ] Job median over 5 or more first attempts, per machine class, is
       reported against the baseline.
 
@@ -348,14 +354,8 @@ template. → `references/sandbox.md`.
 
 ## Not built yet
 
-- The toolchain rename in sandboxes. Each sandbox downloads the pinned
-  release once; `ci-cache-env.sh` could rename the image's `stable` like
-  CI does.
 - Replay of Rust test results (a design exists).
-- A fingerprint diff on the server side (`/v1/stats/branches` saying which
-  input differed); today the action compares per run.
-- Go through `GOCACHEPROG`.
-- Temporary Docker credentials.
+- Native OCI v2 BuildKit cache in R2; Docker layers stay on `type=gha` today.
 
 Turbo already replays task outputs, test logs included, across the same
 tiers. → `references/roadmap.md`.
