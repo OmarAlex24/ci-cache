@@ -1,0 +1,6 @@
+# Its own workspace root: the dashboard never touches the Worker's package.json or lockfile.
+allowBuilds:
+  esbuild: true
+minimumReleaseAgeExclude:
+  - vite@8.4.2
+  - lucide-react@1.89.0
