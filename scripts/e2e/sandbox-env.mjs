@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { check, ROOT, run, startWorker } from "./lib.mjs";
 
 const SCRIPT = join(ROOT, "scripts", "ci-cache-env.sh");
+const CHECK_SCRIPT = join(ROOT, "scripts", "ci-cache-check.sh");
 const REPO = "acme/e2e-sandbox";
 const REPO_ID = 555000111;
 
@@ -358,6 +359,8 @@ try {
   let mockTier = "main-ro";
   let lastSessionReq = null;
   let mockFpCalls = 0;
+  let mockFpGets = 0;
+  let mockCiFingerprint = "";
   const mockServer = createServer((req, res) => {
     const chunks = [];
     req.on("data", (chunk) => chunks.push(chunk));
@@ -383,6 +386,24 @@ try {
       if (req.method === "PUT" && req.url === "/v1/fingerprint") {
         mockFpCalls += 1;
         res.writeHead(204).end();
+        return;
+      }
+      if (req.method === "GET" && req.url === "/v1/fingerprint") {
+        mockFpGets += 1;
+        if (mockCiFingerprint) {
+          res.writeHead(200, {
+            "content-type": "text/plain; charset=utf-8",
+            "x-fingerprint-kind": "ci",
+            "x-fingerprint-source": "main",
+            "last-modified": "Fri, 18 Dec 2026 20:00:00 GMT",
+          }).end(mockCiFingerprint);
+          return;
+        }
+        res.writeHead(404).end();
+        return;
+      }
+      if (req.method === "GET" && req.url === "/v8/artifacts/status") {
+        res.writeHead(200, { "content-type": "application/json" }).end('{"status":"enabled"}');
         return;
       }
       res.writeHead(404).end();
@@ -437,6 +458,50 @@ try {
     });
     const elapsed = Date.now() - t0;
     check(r.code === 0 && elapsed < 1500, `detached fingerprint under renewal timeout finishes fast (${elapsed} ms)`);
+
+    console.log("15. main-ro parity check, CI_CACHE_PARITY_CHECK=false, and ci-cache-check.sh static repo lint");
+    mockTier = "main-ro";
+    mockFpCalls = 0;
+    mockFpGets = 0;
+    mockCiFingerprint = "== machine\narch:         x86_64\n== node\nnode_major:   v99\nturbo.json:   present\nturbo:        2.11.10\n";
+    const roParityHome = join(work, "ro-parity-home");
+    mkdirSync(roParityHome);
+    r = await sandboxEnv({ dir: repoDir, home: roParityHome, extraEnv: { CI_CACHE_URL: mockUrl } });
+    check(r.code === 0 && mockFpCalls === 0 && mockFpGets === 1, "main-ro skips PUT but still performs proactive GET parity check");
+    check(
+      r.stderr.includes("KEY node/node_major:") && r.stderr.includes("ci=v99") && existsSync(join(roParityHome, ".ci-cache", "parity.status")),
+      "main-ro parity check warns on KEY mismatch and writes ~/.ci-cache/parity.status",
+    );
+    mockFpGets = 0;
+    r = await sandboxEnv({ dir: repoDir, home: roParityHome, extraEnv: { CI_CACHE_URL: mockUrl, CI_CACHE_PARITY_CHECK: "false" } });
+    check(r.code === 0 && mockFpGets === 0, "CI_CACHE_PARITY_CHECK=false skips GET /v1/fingerprint");
+
+    // Static repo lint via ci-cache-check.sh: Turbo signature/CI/gitignore + Rust + Go -trimpath.
+    const lintRepo = join(work, "lint-repo");
+    mkdirSync(lintRepo);
+    await run("git", ["-C", lintRepo, "init", "-q", "-b", "feat/lint"]);
+    writeFileSync(
+      join(lintRepo, "turbo.json"),
+      JSON.stringify({ remoteCache: { signature: true }, globalEnv: ["CI", "NODE_ENV"], tasks: { build: {} } }),
+    );
+    writeFileSync(join(lintRepo, "Cargo.toml"), "[package]\nname = \"x\"\nversion = \"0.1.0\"\n");
+    writeFileSync(join(lintRepo, "go.mod"), "module example.com/lint\n\ngo 1.24\n");
+    const lintCheck = await run("bash", [CHECK_SCRIPT, lintRepo, "--json"], {
+      cwd: lintRepo,
+      env: { PATH: process.env.PATH, HOME: roParityHome, CI_CACHE_ENV_FILE: join(roParityHome, ".ci-cache.env") },
+    });
+    const lintJson = JSON.parse(lintCheck.stdout);
+    const warningsText = lintJson.lint.warnings.join("\n");
+    check(
+      lintCheck.code === 0 &&
+        warningsText.includes("remoteCache.signature") &&
+        warningsText.includes("hashes CI") &&
+        warningsText.includes(".turbo is not ignored") &&
+        warningsText.includes("without rust-toolchain.toml") &&
+        warningsText.includes("-trimpath"),
+      `ci-cache-check.sh surfaces static Turbo/Rust/Go lint warnings (got ${JSON.stringify(lintJson.lint.warnings)})`,
+    );
+    check(!lintCheck.stdout.includes(mockUrl) && !lintCheck.stdout.includes(key), "ci-cache-check.sh never leaks Worker URL or sandbox key");
   } finally {
     await new Promise((resolve) => mockServer.close(resolve));
   }

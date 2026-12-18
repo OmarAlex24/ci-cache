@@ -3,11 +3,12 @@
 # Connects a repo's Boat sandboxes to the ci-cache engine:
 #   1. finds the Boat environment that holds the repo (or takes it as an argument);
 #   2. sets CI_CACHE_URL and CI_CACHE_SANDBOX_KEY in it (values from stdin, never argv);
-#   3. delivers four Boat secret files into ~/.ci-cache/ in the sandbox: the engine's
-#      scripts/ci-cache-env.sh, scripts/ci-cache-hook.sh (for a launcher's BASH_ENV) and
+#   3. delivers Boat secret files into ~/.ci-cache/ in the sandbox: the engine's
+#      scripts/ci-cache-env.sh, scripts/ci-cache-hook.sh (for a launcher's BASH_ENV),
 #      scripts/cache-fingerprint.sh (ci-cache-env.sh uploads its output for CI to compare),
-#      plus this skill's templates/sandbox-install-sccache.sh (the Boat image has cargo
-#      but no sccache);
+#      scripts/fingerprint-diff.sh (proactive parity check) and scripts/ci-cache-check.sh
+#      (`ci-cache doctor`), plus this skill's templates/sandbox-install-sccache.sh (the
+#      Boat image has cargo but no sccache);
 #   4. runs `boat env upgrade` so live sandboxes get the new version.
 #
 #   connect-sandbox.sh <owner/repo> [env] [--dry-run] [--create-env] [--dir DIR] [--label L]
@@ -96,6 +97,9 @@ if [[ -z $engine && -f $skill_root/../../scripts/ci-cache-env.sh ]]; then engine
 [[ -n $engine ]] || die "set CI_CACHE_REPO to your ci-cache checkout (it holds scripts/ci-cache-env.sh)"
 env_script=$engine/scripts/ci-cache-env.sh
 hook_script=$engine/scripts/ci-cache-hook.sh
+fp_script=$engine/scripts/cache-fingerprint.sh
+diff_script=$engine/scripts/fingerprint-diff.sh
+check_script=$engine/scripts/ci-cache-check.sh
 installer=$skill_root/templates/sandbox-install-sccache.sh
 
 boat=${BOAT:-}
@@ -106,6 +110,9 @@ command -v "$boat" >/dev/null 2>&1 || die "boat CLI not found (set BOAT)"
 command -v jq >/dev/null 2>&1 || die "jq is required"
 [[ -f $env_script ]] || die "no $env_script (set CI_CACHE_REPO)"
 [[ -f $hook_script ]] || die "no $hook_script (set CI_CACHE_REPO)"
+[[ -f $fp_script ]] || die "no $fp_script (set CI_CACHE_REPO)"
+[[ -f $diff_script ]] || die "no $diff_script (set CI_CACHE_REPO)"
+[[ -f $check_script ]] || die "no $check_script (set CI_CACHE_REPO)"
 [[ -f $keys_file ]] || die "no $keys_file"
 [[ -f $installer ]] || die "no $installer"
 
@@ -206,7 +213,9 @@ echo "Worker:      $url"
 echo "key:         CI_CACHE_SANDBOX_KEY from $key_var in $keys_file"
 echo "files:       $env_script ($engine_rev) -> /home/user/$dir/ci-cache-env.sh"
 echo "             $hook_script -> /home/user/$dir/ci-cache-hook.sh"
-echo "             $engine/scripts/cache-fingerprint.sh -> /home/user/$dir/cache-fingerprint.sh"
+echo "             $fp_script -> /home/user/$dir/cache-fingerprint.sh"
+echo "             $diff_script -> /home/user/$dir/fingerprint-diff.sh"
+echo "             $check_script -> /home/user/$dir/ci-cache-check.sh"
 echo "             $installer -> /home/user/$dir/install-sccache.sh"
 $dry_run && echo "mode:        dry run, nothing changes"
 echo
@@ -263,7 +272,8 @@ fi
 # cache-fingerprint.sh goes next to ci-cache-env.sh, which uploads its output after each
 # session so the branch's CI compares fingerprints on its own.
 for pair in "ci-cache-env.sh:$env_script" "ci-cache-hook.sh:$hook_script" \
-  "cache-fingerprint.sh:$engine/scripts/cache-fingerprint.sh" "install-sccache.sh:$installer"; do
+  "cache-fingerprint.sh:$fp_script" "fingerprint-diff.sh:$diff_script" \
+  "ci-cache-check.sh:$check_script" "install-sccache.sh:$installer"; do
   target=$dir/${pair%%:*} source=${pair#*:}
   step "set-file $target (from $source)" -- env set-file "$env_name" "$target" --from "$source"
   if ! $dry_run; then

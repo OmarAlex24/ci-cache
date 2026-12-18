@@ -27,6 +27,8 @@
 #   CI_CACHE_RENEWAL_TIMEOUT  seconds cap for a renewal (set by ci-cache-hook.sh)
 #   CI_CACHE_FINGERPRINT=false  don't upload the cache fingerprint (see below)
 #   CI_CACHE_FINGERPRINT_SCRIPT path to cache-fingerprint.sh (default: next to this script)
+#   CI_CACHE_PARITY_CHECK=false don't fetch CI's fingerprint to warn about KEY mismatches
+#   CI_CACHE_DIFF_SCRIPT        path to fingerprint-diff.sh (default: next to this script)
 #
 # Exit codes:
 #   0  session written
@@ -243,7 +245,10 @@ body+="}"
 tmp=$(mktemp)
 new_env=""
 fp=""
-trap 'rm -f "$tmp" ${fp:+"$fp"} ${new_env:+"$new_env"}' EXIT
+ci_fp=""
+fp_hdr=""
+parity_tmp=""
+trap 'rm -f "$tmp" ${fp:+"$fp"} ${ci_fp:+"$ci_fp"} ${fp_hdr:+"$fp_hdr"} ${parity_tmp:+"$parity_tmp"} ${new_env:+"$new_env"}' EXIT
 
 # The key goes through stdin (-H @-) so it doesn't show up in the process list.
 curl_timeout=()
@@ -663,53 +668,192 @@ if ((has_sccache)); then
 fi
 
 # Best effort from here on: the session and the exports are done.
-upload_fingerprint() {
-  local script_dir=${BASH_SOURCE[0]%/*}
-  if [[ $script_dir == "${BASH_SOURCE[0]}" ]]; then script_dir=.; fi
+script_dir=${BASH_SOURCE[0]%/*}
+if [[ $script_dir == "${BASH_SOURCE[0]}" ]]; then script_dir=.; fi
+
+sanitize_parity() {
+  local s=$1
+  s=$(printf '%s' "$s" | LC_ALL=C sed -E $'s/\x1B\\[[0-9;?]*[ -/]*[@-~]//g' 2>/dev/null) || s=""
+  if command -v tr >/dev/null 2>&1; then
+    s=$(printf '%s' "$s" | tr -d '\000-\010\013-\037\177' 2>/dev/null) || s=""
+  fi
+  s=${s//"$token"/<redacted>}
+  s=${s//"$key"/<redacted>}
+  s=${s//"$url"/<redacted-url>}
+  s=$(printf '%s' "$s" | sed -E 's#://[^/@[:space:]]+@#://<redacted>@#g; s/(sk|rk)_[A-Za-z0-9_-]+/<redacted>/g' 2>/dev/null) || s=""
+  printf '%s' "$s"
+}
+
+generate_local_fingerprint() { # <out_file> <warn_on_missing: 0|1>
+  local out_file=$1 warn_missing=${2:-1}
   local script=${CI_CACHE_FINGERPRINT_SCRIPT:-$script_dir/cache-fingerprint.sh}
   if [[ ! -r $script ]]; then
-    warn "$script not found: cache fingerprint not uploaded (CI can't compare it)"
-    return 0
+    if ((warn_missing)); then
+      warn "$script not found: cache fingerprint not uploaded (CI can't compare it)"
+    fi
+    return 1
   fi
-  local fp_file
-  fp_file=$(mktemp) || { warn "could not create temporary file for cache fingerprint"; return 0; }
-  fp=$fp_file
   # The environment the build sees: the exports loaded, from the checkout root.
-  # GOTOOLCHAIN=local ensures Go never downloads a toolchain during session renewal.
+  # cache-fingerprint.sh scopes GOTOOLCHAIN=local to its own go probes so it captures the real env.
   # shellcheck source=/dev/null
-  if ! (export CI_CACHE_NO_REFRESH=1 GOTOOLCHAIN=local _CI_CACHE_HOOK_ACTIVE=1 && set -a && . "$env_file" && set +a && cd "$dir_abs" && bash "$script") >"$fp_file" 2>/dev/null || [[ ! -s $fp_file ]]; then
-    rm -f "$fp_file"
-    fp=""
-    warn "cache-fingerprint.sh failed: cache fingerprint not uploaded"
-    return 0
+  if ! (export CI_CACHE_NO_REFRESH=1 _CI_CACHE_HOOK_ACTIVE=1 && set -a && . "$env_file" && set +a && cd "$dir_abs" && bash "$script") >"$out_file" 2>/dev/null || [[ ! -s $out_file ]]; then
+    if ((warn_missing)); then
+      warn "cache-fingerprint.sh failed: cache fingerprint not uploaded"
+    fi
+    return 1
   fi
   # cache-fingerprint.sh already drops secrets; this guard makes sure neither credential leaves.
-  if grep -qF -- "$token" "$fp_file" || grep -qF -- "$key" "$fp_file"; then
-    rm -f "$fp_file"
-    fp=""
-    warn "the fingerprint contained a credential: not uploaded"
+  if grep -qF -- "$token" "$out_file" || grep -qF -- "$key" "$out_file"; then
+    if ((warn_missing)); then
+      warn "the fingerprint contained a credential: not uploaded"
+    fi
+    return 1
+  fi
+  return 0
+}
+
+check_parity() { # <existing_local_fp_or_empty> <quiet_stderr: 0|1>
+  local existing_fp=$1 quiet=${2:-0}
+  local diff_script=${CI_CACHE_DIFF_SCRIPT:-$script_dir/fingerprint-diff.sh}
+  [[ -r $diff_script ]] || return 0
+
+  local remote_fp hdr_file code source_hdr local_fp owned_local=0
+  remote_fp=$(mktemp) || return 0
+  ci_fp=$remote_fp
+  hdr_file=$(mktemp) || { rm -f "$remote_fp"; ci_fp=""; return 0; }
+  fp_hdr=$hdr_file
+
+  code=$(printf 'Authorization: Bearer %s\n' "$token" | curl -sS --connect-timeout 3 --max-time 4 --retry 1 \
+    -D "$hdr_file" -H @- -o "$remote_fp" -w '%{http_code}' "$url/v1/fingerprint" 2>/dev/null) || code=000
+
+  if [[ $code != 200 || ! -s $remote_fp ]]; then
+    rm -f "$remote_fp" "$hdr_file"
+    ci_fp=""; fp_hdr=""
     return 0
   fi
-  local code
-  code=$(printf 'Authorization: Bearer %s\n' "$token" | curl -sS --connect-timeout 3 --max-time 5 --retry 2 -X PUT \
-    -H @- -H 'content-type: text/plain; charset=utf-8' --data-binary "@$fp_file" \
-    -o /dev/null -w '%{http_code}' "$url/v1/fingerprint" 2>/dev/null) || code=000
-  rm -f "$fp_file"
-  fp=""
-  if [[ $code == 204 ]]; then
-    echo "ci-cache: cache fingerprint uploaded (the branch's CI compares it with its own)"
-  else
-    warn "uploading the cache fingerprint answered $code: CI won't compare it"
+
+  local_fp=$existing_fp
+  if [[ -z $local_fp || ! -s $local_fp ]]; then
+    local_fp=$(mktemp) || { rm -f "$remote_fp" "$hdr_file"; ci_fp=""; fp_hdr=""; return 0; }
+    fp=$local_fp
+    owned_local=1
+    if ! generate_local_fingerprint "$local_fp" 0; then
+      rm -f "$local_fp" "$remote_fp" "$hdr_file"
+      fp=""; ci_fp=""; fp_hdr=""
+      return 0
+    fi
+  fi
+
+  source_hdr=$(awk -F: 'tolower($1)=="x-fingerprint-source" { v=$2; gsub(/^[ \t\r]+|[ \t\r]+$/, "", v); print v; exit }' "$hdr_file" 2>/dev/null || true)
+  source_hdr=$(sanitize_parity "${source_hdr:-unknown}")
+  [[ -n $source_hdr ]] || source_hdr=unknown
+
+  local diff_out="" diff_rc=0
+  diff_out=$(FP_FORMAT=tsv bash "$diff_script" "$local_fp" "$remote_fp" 2>/dev/null) || diff_rc=$?
+  rm -f "$remote_fp" "$hdr_file"
+  ci_fp=""; fp_hdr=""
+  if ((owned_local)); then
+    rm -f "$local_fp"
+    fp=""
+  fi
+  ((diff_rc <= 1)) || return 0
+
+  local key_count=0
+  local -a key_lines=()
+  local cls item sb ci_val clean_line
+  while IFS=$'\t' read -r cls item sb ci_val; do
+    [[ ${cls:-} == KEY ]] || continue
+    key_count=$((key_count + 1))
+    clean_line=$(sanitize_parity "KEY ${item/|//}: sandbox=${sb:0:120} ci=${ci_val:0:120}")
+    key_lines+=("$clean_line")
+  done <<<"$diff_out"
+
+  # Write redacted parity.status atomically (mode 600) under ~/.ci-cache/.
+  if [[ -n ${HOME:-} ]] && command -v mkdir >/dev/null 2>&1; then
+    local status_dir=$HOME/.ci-cache status_file=$HOME/.ci-cache/parity.status
+    local checked_at clean_branch status_word
+    checked_at=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo "")
+    clean_branch=$(sanitize_parity "$branch")
+    if ((key_count > 0)); then status_word=mismatch; else status_word=match; fi
+    if (umask 077 && mkdir -p "$status_dir" && chmod 700 "$status_dir") 2>/dev/null; then
+      local tmp_status
+      if tmp_status=$(umask 077 && mktemp "$status_dir/parity.status.XXXXXX" 2>/dev/null); then
+        parity_tmp=$tmp_status
+        {
+          printf 'checked_at=%s\n' "$checked_at"
+          printf 'branch=%s\n' "$clean_branch"
+          printf 'source=%s\n' "$source_hdr"
+          printf 'status=%s\n' "$status_word"
+          printf 'keys=%d\n' "$key_count"
+          if ((key_count > 0)); then
+            printf '%s\n' "${key_lines[@]}"
+          fi
+        } >"$tmp_status"
+        chmod 600 "$tmp_status" 2>/dev/null || true
+        mv -f "$tmp_status" "$status_file" 2>/dev/null || rm -f "$tmp_status"
+        parity_tmp=""
+      fi
+    fi
+  fi
+
+  if ((key_count > 0 && quiet == 0)); then
+    warn "$key_count cache key mismatch(es) vs CI (source: $source_hdr):"
+    local shown=0 line
+    for line in "${key_lines[@]}"; do
+      echo "ci-cache:   $line" >&2
+      shown=$((shown + 1))
+      if ((shown >= 5)); then break; fi
+    done
+    if ((key_count > 5)); then
+      echo "ci-cache:   ... and $((key_count - 5)) more" >&2
+    fi
+    echo "ci-cache:   run: bash ~/.ci-cache/ci-cache-check.sh" >&2
+  fi
+  return 0
+}
+
+fingerprint_and_parity() { # <detached: 0|1>
+  local detached=${1:-0}
+  local want_upload=0 want_parity=0
+  if [[ $tier != main-ro && ${CI_CACHE_FINGERPRINT:-true} != false ]]; then want_upload=1; fi
+  if [[ ${CI_CACHE_PARITY_CHECK:-true} != false ]]; then want_parity=1; fi
+  ((want_upload || want_parity)) || return 0
+
+  if ((want_upload)); then
+    local fp_file
+    fp_file=$(mktemp) || { warn "could not create temporary file for cache fingerprint"; return 0; }
+    fp=$fp_file
+    if ! generate_local_fingerprint "$fp_file" 1; then
+      rm -f "$fp_file"
+      fp=""
+      return 0
+    fi
+    local code
+    code=$(printf 'Authorization: Bearer %s\n' "$token" | curl -sS --connect-timeout 3 --max-time 5 --retry 2 -X PUT \
+      -H @- -H 'content-type: text/plain; charset=utf-8' --data-binary "@$fp_file" \
+      -o /dev/null -w '%{http_code}' "$url/v1/fingerprint" 2>/dev/null) || code=000
+    if [[ $code == 204 ]]; then
+      echo "ci-cache: cache fingerprint uploaded (the branch's CI compares it with its own)"
+    else
+      warn "uploading the cache fingerprint answered $code: CI won't compare it"
+    fi
+    if ((want_parity)); then
+      check_parity "$fp_file" "$detached" || true
+    fi
+    rm -f "$fp_file"
+    fp=""
+  elif ((want_parity)); then
+    check_parity "" "$detached" || true
   fi
 }
 
-if [[ $tier != main-ro && ${CI_CACHE_FINGERPRINT:-true} != false ]]; then
+if [[ ($tier != main-ro && ${CI_CACHE_FINGERPRINT:-true} != false) || ${CI_CACHE_PARITY_CHECK:-true} != false ]]; then
   if [[ ${CI_CACHE_RENEWAL_TIMEOUT:-} =~ ^[0-9]+$ && $CI_CACHE_RENEWAL_TIMEOUT -gt 0 ]]; then
-    # Under a hook renewal cap, detach the fingerprint upload so a slow toolchain probe or
-    # network blip never causes timeout(1) to kill ci-cache-env.sh and wipe a valid session.
+    # Under a hook renewal cap, detach fingerprint upload + parity check so a slow toolchain
+    # probe or network blip never causes timeout(1) to kill ci-cache-env.sh and wipe a valid session.
     # Close inherited fds > 2 (such as ci-cache-hook.sh's flock fd) so locks/pipes release.
     (
-      trap 'rm -f "${fp:-}"' EXIT
+      trap 'rm -f ${fp:+"$fp"} ${ci_fp:+"$ci_fp"} ${fp_hdr:+"$fp_hdr"} ${parity_tmp:+"$parity_tmp"}' EXIT
       for _fd_path in /proc/"$BASHPID"/fd/*; do
         _fd=${_fd_path##*/}
         if [[ $_fd =~ ^[0-9]+$ ]] && ((_fd > 2)); then
@@ -719,10 +863,10 @@ if [[ $tier != main-ro && ${CI_CACHE_FINGERPRINT:-true} != false ]]; then
       if [[ ${_CI_CACHE_HOOK_LOCK_FD:-} =~ ^[0-9]+$ ]] && ((_CI_CACHE_HOOK_LOCK_FD > 2)); then
         eval "exec ${_CI_CACHE_HOOK_LOCK_FD}>&-" 2>/dev/null || true
       fi
-      upload_fingerprint || true
+      fingerprint_and_parity 1 || true
     ) </dev/null >/dev/null 2>&1 &
   else
-    upload_fingerprint || warn "fingerprint upload failed"
+    fingerprint_and_parity 0 || warn "fingerprint check failed"
   fi
 fi
 

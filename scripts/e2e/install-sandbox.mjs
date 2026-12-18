@@ -46,10 +46,15 @@ try {
   console.log("1. piped from the pinned ref");
   let r = await piped("ok", `--ref ${REF}`);
   check(r.code === 0, `exits 0${r.code ? `: ${r.out}` : ""}`);
-  for (const f of ["ci-cache-env.sh", "ci-cache-hook.sh", "cache-fingerprint.sh"]) {
+  for (const f of ["ci-cache-env.sh", "ci-cache-hook.sh", "cache-fingerprint.sh", "fingerprint-diff.sh", "ci-cache-check.sh"]) {
     const installed = join(r.home, ".ci-cache", f);
     check(readFileSync(installed, "utf8") === readFileSync(join(ROOT, "scripts", f), "utf8") && (statSync(installed).mode & 0o111) !== 0, `~/.ci-cache/${f} is the repo's file, executable`);
   }
+  const doctorRun = await run("bash", [join(r.home, ".ci-cache", "ci-cache-check.sh"), "--json"], {
+    cwd: r.home,
+    env: { PATH: process.env.PATH, HOME: r.home },
+  });
+  check(doctorRun.code === 0 && JSON.parse(doctorRun.stdout).session.ok === false, "installed ~/.ci-cache/ci-cache-check.sh --json runs cleanly");
   const cli = join(r.home, ".ci-cache", "scripts", "ci-cache-archive.mjs");
   check(readFileSync(cli, "utf8") === readFileSync(join(ROOT, "scripts", "ci-cache-archive.mjs"), "utf8"), "~/.ci-cache/scripts/ci-cache-archive.mjs is the repo's file");
   for (const lib of ["action", "client", "format", "roots", "transfer"]) {

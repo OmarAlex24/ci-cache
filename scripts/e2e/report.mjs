@@ -4,6 +4,7 @@
 // that same real output with larger counts and durations) and with a real turbo run that
 // writes its summaries through TURBO_RUN_SUMMARY=true, as the setup action sets it.
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -19,7 +20,11 @@ function job(name, { session, fingerprint } = {}) {
   const dir = join(work, name);
   for (const d of ["temp/ci-cache", "workspace", "bin"]) mkdirSync(join(dir, d), { recursive: true });
   writeFileSync(join(dir, "summary"), "");
-  if (session) writeFileSync(join(dir, "temp/ci-cache/session"), `tier=${session.tier}\nbranch=${session.branch}\nworkdir=${join(dir, "workspace")}\n`);
+  if (session) {
+    let content = `tier=${session.tier}\nbranch=${session.branch}\nworkdir=${join(dir, "workspace")}\n`;
+    if (session.startedAtMs !== undefined) content += `started_at_ms=${session.startedAtMs}\n`;
+    writeFileSync(join(dir, "temp/ci-cache/session"), content);
+  }
   if (fingerprint) writeFileSync(join(dir, "temp/ci-cache/fingerprint-compare"), fingerprint);
   return dir;
 }
@@ -98,8 +103,19 @@ try {
   check(r.summary.includes("| Session | `rama` (branch feature/&lt;b&gt;&#124;x) |"), "session tier and branch (escaped)");
   check(r.summary.includes("| sccache | 1 hits, 2 misses (33.3 % hit rate); no time-saved estimate (fewer than 10 compilations in this job to average) |"), "sccache: 1 hit, 2 misses, 33.3 %, and no estimate from 2 compilations");
   check(
-    r.summary.includes("| Turbo | 2 of 4 tasks from cache, 0 of them remote (50.0 %); 2 run(s); 339 ms of task time saved (Turbo's timeSaved, summed over tasks) |"),
-    "turbo: only this job's runs (2 of 4 from cache), 166 + 173 ms saved",
+    r.summary.includes("| Turbo | 2 of 4 tasks from cache, 0 remote / 2 local (50.0 %); 2 run(s), 276 ms wall; 339 ms of task time saved |"),
+    "turbo: only this job's runs (2 of 4 from cache, 0 remote / 2 local, 276 ms wall), 339 ms saved",
+  );
+  check(
+    r.summary.includes("<details open><summary>Turbo task breakdown (2/4 cached)</summary>") &&
+      r.summary.includes("| `build` | 2/4 (50.0 %) | 0 | 2 | 2 | 0 | 533 ms | 339 ms |"),
+    "turbo: expanded per-task-family breakdown table on misses",
+  );
+  check(
+    r.summary.includes("`.turbo/*` in task inputs") &&
+      r.summary.includes("0 remote hits with active session") &&
+      r.summary.includes("Slowest missed tasks:"),
+    "turbo: emits automatic red-flag callouts",
   );
   check(
     r.summary.includes("| Go | 11 of 14 lookups hit (78.6 %): 6 local, 5 remote, 3 misses; 15.0 MiB read, 6.0 MiB written in 5 writes; 1.2 s reading remote hits, 1 writes skipped over the size cap, 1 remote errors |"),
@@ -111,7 +127,14 @@ try {
   );
   check(r.summary.includes("**2 line(s) that enter the cache keys differ"), "fingerprint mismatch with the number of lines");
   check(!r.summary.includes("/tmp/sccache") && !r.out.includes("Local disk"), "never prints sccache's cache location");
-  check(r.stdout.split("\n").every((l) => l === "" || l.startsWith("ci-cache report: ")), "every log line is prefixed (no workflow commands)");
+  check(
+    r.stdout.split("\n").every((l) => l === "" || l.startsWith("ci-cache report: ") || l.startsWith("ci-cache metrics: ")),
+    "every log line is prefixed (no workflow commands)",
+  );
+  check(
+    r.stdout.includes("ci-cache metrics: tier=rama turbo_cached=2 turbo_remote=0 turbo_attempted=4 turbo_wall_ms=276 turbo_saved_ms=339 turbo_restore_ms=0 sccache_hits=1 sccache_misses=2 sccache_avg_read_ms=0"),
+    "emits machine-readable ci-cache metrics line",
+  );
 
   console.log("2. the same without jq (python3 fallback)");
   dir = job("no-jq", { session: { tier: "rama", branch: "feature/x" }, fingerprint: "status=match\nkeys=0\n" });
@@ -119,19 +142,26 @@ try {
   turboRuns(dir, ["turbo-run-1.json", "turbo-run-3.json"]);
   goAndArchiveFixtures(dir);
   r = await report(dir, { path: await pathWithoutJq(dir) });
-  check(r.code === 0 && r.summary.includes("1 hits, 2 misses (33.3 % hit rate)") && r.summary.includes("2 of 4 tasks from cache") && r.summary.includes("339 ms of task time saved"), "same numbers without jq");
+  check(
+    r.code === 0 &&
+      r.summary.includes("1 hits, 2 misses (33.3 % hit rate)") &&
+      r.summary.includes("2 of 4 tasks from cache, 0 remote / 2 local (50.0 %); 2 run(s), 276 ms wall; 339 ms of task time saved") &&
+      r.summary.includes("| `build` | 2/4 (50.0 %) | 0 | 2 | 2 | 0 | 533 ms | 339 ms |"),
+    "same numbers and task breakdown without jq",
+  );
   check(r.summary.includes("11 of 14 lookups hit (78.6 %)") && r.summary.includes("1 exact, 1 prefix, 1 misses"), "same Go and archive numbers without jq");
   check(r.summary.includes("matches the sandbox's"), "fingerprint match");
 
-  console.log("2b. a warm sccache: the time-saved estimate, with and without jq");
+  console.log("2b. a warm sccache: the time-saved estimate and avg hit read, with and without jq");
   dir = job("warm", { session: { tier: "rama", branch: "feature/x" } });
   fakeSccache(dir, "sccache-warm.json");
   r = await report(dir);
-  // 90 hits × (24 s / 12 compilations) − 0.9 s reading them = 179.1 s.
-  const estimate = "90 hits, 12 misses (88.2 % hit rate); est. ~2 min 59 s of compile time saved (hits × this job's average compile time over 12 compilations; summed over crates, not wall-clock)";
-  check(r.code === 0 && r.summary.includes(`| sccache | ${estimate} |`), "hits × average compile time − hit reads, labeled as an estimate");
+  // 90 hits × (24 s / 12 compilations) − 0.9 s reading them = 179.1 s; avg hit read = 900ms / 90 = 10ms.
+  const estimate = "90 hits, 12 misses (88.2 % hit rate); est. ~2 min 59 s of compile time saved (hits × this job's average compile time over 12 compilations; summed over crates, not wall-clock); avg hit read 10 ms";
+  check(r.code === 0 && r.summary.includes(`| sccache | ${estimate} |`), "hits × average compile time − hit reads and avg hit read latency");
+  check(r.stdout.includes("sccache_hits=90 sccache_misses=12 sccache_avg_read_ms=10"), "metrics line includes sccache_avg_read_ms=10");
   r = await report(dir, { path: await pathWithoutJq(dir) });
-  check(r.summary.includes(estimate), "the same estimate without jq");
+  check(r.summary.includes(estimate), "the same estimate and avg hit read without jq");
 
   console.log("2c. ci-cache-go v1.3 wire and dropped-upload stats");
   dir = job("go-wire", { session: { tier: "rama", branch: "feature/go-wire" } });
@@ -218,9 +248,189 @@ try {
   // A PATH without sccache: the host's real sccache server must not be touched.
   r = await report(dir, { path: await pathWithoutJq(dir) });
   check(
-    r.code === 0 && /\| Turbo \| 1 of 2 tasks from cache, 0 of them remote \(50\.0 %\); 2 run\(s\)(; [0-9.]+ (ms|s) of task time saved \(Turbo's timeSaved, summed over tasks\))? \|/.test(r.summary),
+    r.code === 0 && /\| Turbo \| 1 of 2 tasks from cache, 0 remote \/ 1 local \(50\.0 %\); 2 run\(s\), [0-9.]+ (ms|s) wall(; [0-9.]+ (ms|s) of task time saved)? \|/.test(r.summary),
     "counts the real run summaries: 1 of 2 from cache (and the time saved, when turbo measured any)",
   );
+
+  console.log("6. multi-family Turbo breakdown, red flags (cache:false, loose, remote restore), started_at_ms, and 100% cached collapse");
+  dir = job("rich-turbo", { session: { tier: "rama", branch: "feature/rich", startedAtMs: 2000000 } });
+  const richRunsDir = join(dir, "workspace", ".turbo", "runs");
+  mkdirSync(richRunsDir, { recursive: true });
+  // Stale run with startTime < started_at_ms (must be excluded even with newer mtime!).
+  writeFileSync(
+    join(richRunsDir, "0-stale.json"),
+    JSON.stringify({
+      envMode: "strict",
+      execution: { cached: 1, attempted: 1, startTime: 1000000, endTime: 1000500 },
+      tasks: [{ taskId: "old#build", task: "build", cache: { status: "HIT", source: "LOCAL", timeSaved: 500 }, execution: { startTime: 1000000, endTime: 1000100 } }],
+    }),
+  );
+  // Noise inside node_modules (must be pruned by find!).
+  mkdirSync(join(dir, "workspace", "node_modules", "pkg", ".turbo", "runs"), { recursive: true });
+  writeFileSync(join(dir, "workspace", "node_modules", "pkg", ".turbo", "runs", "noise.json"), "{bad json inside node_modules");
+  // Active run with remote hit, cacheable miss, uncacheable task, loose envMode.
+  writeFileSync(
+    join(richRunsDir, "1-active.json"),
+    JSON.stringify({
+      envMode: "loose",
+      execution: { cached: 1, attempted: 3, startTime: 2001000, endTime: 2004500 },
+      tasks: [
+        {
+          taskId: "app#typecheck",
+          task: "typecheck",
+          cache: { status: "HIT", source: "REMOTE", local: false, remote: true, timeSaved: 5000 },
+          resolvedTaskDefinition: { cache: true },
+          execution: { startTime: 2001000, endTime: 2001400 },
+          inputs: { "index.ts": "aaa" },
+        },
+        {
+          taskId: "app#test",
+          task: "test",
+          cache: { status: "MISS", local: false, remote: false, timeSaved: 0 },
+          resolvedTaskDefinition: { cache: true },
+          execution: { startTime: 2001400, endTime: 2003400 },
+          inputs: { "index.test.ts": "bbb" },
+        },
+        {
+          taskId: "app#deploy-dry",
+          task: "deploy-dry",
+          cache: { status: "MISS", local: false, remote: false, timeSaved: 0 },
+          resolvedTaskDefinition: { cache: false },
+          execution: { startTime: 2003400, endTime: 2004500 },
+          inputs: {},
+        },
+      ],
+    }),
+  );
+  const richJq = await report(dir);
+  const richPy = await report(dir, { path: await pathWithoutJq(dir) });
+  check(
+    richJq.code === 0 &&
+      richJq.summary.includes("1 of 3 tasks from cache, 1 remote / 0 local (33.3 %); 1 run(s), 3.5 s wall; 5.0 s of task time saved; 400 ms remote restore"),
+    "rich Turbo row includes remote/local split, wall time, saved time, and remote restore overhead (and excludes stale startTime + node_modules)",
+  );
+  check(
+    richJq.summary.includes("| `test` | 0/1 (0.0 %) | 0 | 0 | 1 | 0 | 2.0 s | 0 ms |") &&
+      richJq.summary.includes("| `deploy-dry` | 0/1 (0.0 %) | 0 | 0 | 0 | 1 | 1.1 s | 0 ms |") &&
+      richJq.summary.includes("| `typecheck` | 1/1 (100.0 %) | 1 | 0 | 0 | 0 | 0 ms | 5.0 s |"),
+    "per-task-family breakdown sorted by miss wall time with uncacheable count",
+  );
+  check(
+    richJq.summary.includes("Uncacheable tasks (`cache: false`):") &&
+      richJq.summary.includes("`app#deploy-dry`") &&
+      richJq.summary.includes("`envMode: loose`:") &&
+      !richJq.summary.includes("0 remote hits with active session"),
+    "red flags show cache:false and loose envMode without false 0-remote-hit warning",
+  );
+  check(richJq.stdout.includes("turbo_cached=1 turbo_remote=1 turbo_attempted=3 turbo_wall_ms=3500 turbo_saved_ms=5000 turbo_restore_ms=400"), "metrics line matches rich Turbo stats");
+  check(richPy.summary.includes("| `test` | 0/1 (0.0 %) | 0 | 0 | 1 | 0 | 2.0 s | 0 ms |") && richPy.summary.includes("`envMode: loose`:"), "python3 fallback matches jq rich Turbo breakdown");
+
+  // 100% cached run collapses the breakdown details block.
+  const allHitDir = job("all-hit", { session: { tier: "rama", branch: "feature/all-hit", startedAtMs: 2000000 } });
+  mkdirSync(join(allHitDir, "workspace", ".turbo", "runs"), { recursive: true });
+  writeFileSync(
+    join(allHitDir, "workspace", ".turbo", "runs", "hit.json"),
+    JSON.stringify({
+      envMode: "strict",
+      execution: { cached: 1, attempted: 1, startTime: 2001000, endTime: 2001200 },
+      tasks: [{ taskId: "app#lint", task: "lint", cache: { status: "HIT", source: "REMOTE", local: false, remote: true, timeSaved: 900 }, resolvedTaskDefinition: { cache: true }, execution: { startTime: 2001000, endTime: 2001200 } }],
+    }),
+  );
+  r = await report(allHitDir);
+  check(r.summary.includes("<details><summary>Turbo task breakdown (1/1 — 100% cached)</summary>"), "100% cached run collapses breakdown (<details> without open)");
+
+  console.log("7. extra sccache stats (timeouts, read/write errors) with jq and python3");
+  dir = job("sccache-errors", { session: { tier: "rama", branch: "feature/sc-err" } });
+  const scErrJson = JSON.parse(readFileSync(join(FIXTURES, "sccache-warm.json"), "utf8"));
+  scErrJson.stats.cache_timeouts = 2;
+  scErrJson.stats.cache_read_errors = 3;
+  scErrJson.stats.cache_write_errors = 1;
+  writeFileSync(join(dir, "sccache-err.json"), JSON.stringify(scErrJson));
+  writeFileSync(join(dir, "bin", "sccache"), `#!/bin/sh\n[ "$1" = --show-stats ] && cat '${join(dir, "sccache-err.json")}'\n`);
+  chmodSync(join(dir, "bin", "sccache"), 0o755);
+  r = await report(dir);
+  check(
+    r.summary.includes("2 cache timeout(s); 3 cache read error(s); 1 cache write error(s)"),
+    "surfaces non-zero sccache timeouts and read/write errors (jq)",
+  );
+  r = await report(dir, { path: await pathWithoutJq(dir) });
+  check(
+    r.summary.includes("2 cache timeout(s); 3 cache read error(s); 1 cache write error(s)"),
+    "surfaces non-zero sccache timeouts and read/write errors (python3)",
+  );
+
+  console.log("8. late-job toolchain drift check re-diffs against sandbox and uploads true CI fingerprint");
+  let uploadedBody = "";
+  let uploadCount = 0;
+  const mockServer = createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      if (req.method === "PUT" && req.url === "/v1/fingerprint") {
+        uploadCount += 1;
+        uploadedBody = Buffer.concat(chunks).toString("utf8");
+        return res.writeHead(204).end();
+      }
+      res.writeHead(404).end();
+    });
+  });
+  await new Promise((resolve) => mockServer.listen(0, "127.0.0.1", resolve));
+  const mockUrl = `http://127.0.0.1:${mockServer.address().port}`;
+  try {
+    dir = job("drift", { session: { tier: "rama", branch: "feature/drift" }, fingerprint: "status=match\nkeys=0\n" });
+    writeFileSync(
+      join(dir, "temp/ci-cache/ci-fingerprint.txt"),
+      "== machine\narch:         x86_64\n== node\nnode_major:   v20\npm_major:     pnpm@9\nturbo.json:   present\nturbo:        (not installed)\n",
+    );
+    writeFileSync(
+      join(dir, "temp/ci-cache/sandbox-fingerprint.txt"),
+      "== machine\narch:         x86_64\n== node\nnode_major:   v22\npm_major:     pnpm@10\nturbo.json:   present\nturbo:        2.11.10\n",
+    );
+    const driftScripts = join(dir, "scripts");
+    mkdirSync(driftScripts);
+    writeFileSync(
+      join(driftScripts, "cache-fingerprint.sh"),
+      "#!/usr/bin/env bash\nprintf '== machine\\narch:         x86_64\\n== node\\nnode_major:   v24\\npm_major:     pnpm@10\\nturbo.json:   present\\nturbo:        2.11.10\\n'\n",
+    );
+    chmodSync(join(driftScripts, "cache-fingerprint.sh"), 0o755);
+    copyFileSync(join(ROOT, "scripts", "fingerprint-diff.sh"), join(driftScripts, "fingerprint-diff.sh"));
+    chmodSync(join(driftScripts, "fingerprint-diff.sh"), 0o755);
+
+    r = await report(dir, {
+      env: {
+        CI_CACHE_SCRIPTS: driftScripts,
+        CI_CACHE_URL: mockUrl,
+        CI_CACHE_TOKEN: "fake-session-token",
+      },
+    });
+    check(r.code === 0, "drift check exits 0");
+    check(
+      r.stdout.includes("::warning title=ci-cache toolchain drift::") && r.stdout.includes("node_major (v20 -> v24)"),
+      "emits toolchain drift ::warning",
+    );
+    check(
+      r.stdout.includes("::warning title=ci-cache cache key mismatch::node_major: sandbox=v22 ci=v24"),
+      "emits real late-job KEY mismatch ::warning",
+    );
+    check(
+      r.summary.includes("**1 line(s) that enter the cache keys differ from the sandbox's** (detected at report time after toolchain drift") &&
+        r.summary.includes("| node_major | v22 | v24 |"),
+      "updates summary fingerprint row from false match to mismatch with table",
+    );
+    check(uploadCount === 1 && uploadedBody.includes("node_major:   v24"), "uploads late-job CI fingerprint to Worker on rama");
+    check(!r.stdout.includes(mockUrl) && !r.stdout.includes("fake-session-token"), "never logs Worker URL or token");
+
+    // main-ro must NOT upload late-job fingerprint.
+    uploadCount = 0;
+    const roDir = job("drift-ro", { session: { tier: "main-ro", branch: "main" }, fingerprint: "status=skipped\nkeys=0\n" });
+    writeFileSync(join(roDir, "temp/ci-cache/ci-fingerprint.txt"), "== machine\narch: x86_64\n== node\nnode_major: v20\n");
+    r = await report(roDir, {
+      env: { CI_CACHE_SCRIPTS: driftScripts, CI_CACHE_URL: mockUrl, CI_CACHE_TOKEN: "fake-session-token" },
+    });
+    check(r.code === 0 && uploadCount === 0, "main-ro does not PUT late-job CI fingerprint");
+  } finally {
+    await new Promise((resolve) => mockServer.close(resolve));
+  }
 
   console.log("e2e report: OK");
 } catch (error) {
