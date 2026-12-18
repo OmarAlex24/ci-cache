@@ -1,13 +1,26 @@
 import { Hono, type Context } from "hono";
 
 import { readConfig, readSessionSecret } from "../config.ts";
-import { branchKey, constantTimeEqual } from "../crypto.ts";
+import { constantTimeEqual } from "../crypto.ts";
 import { badRequest, forbidden, HttpError, unauthorized } from "../errors.ts";
 import { readSmallJson } from "../http.ts";
 import { recordCacheEvent } from "../metrics/record.ts";
 import { requireSession } from "../session/middleware.ts";
 import type { SessionClaims } from "../session/token.ts";
 import {
+  cacheAndTee,
+  clientHeadersFromEdge,
+  discardEdgeResponse,
+  edgeResponseBody,
+  MAX_EDGE_CACHE_BYTES,
+  matchEdgeCache,
+  readEdgeMeta,
+  requestOrigin,
+  safeWaitUntil,
+  waitUntilOf,
+} from "../storage/edge-cache.ts";
+import {
+  cachedBranchKey,
   getWithFallback,
   readResult,
   tierLayout,
@@ -29,6 +42,10 @@ const MAX_LIST_PAGES = 5;
 const UPLOAD_TOKEN_TTL_SECONDS = 60 * 60;
 const MAX_UPLOAD_PARTS = 10000;
 const DEDUP_FRESH_MS = { rama: 3 * 24 * 60 * 60 * 1000, main: 10 * 24 * 60 * 60 * 1000 } as const;
+// Same-tier dedup only reuses blobs up to DEDUP_FRESH_MS old, so exact manifests fresher
+// than 3d on ramas/ (7d lifecycle) or 15d on main/ (30d lifecycle) retain >= 1d / >= 5d
+// margin before lifecycle expiration and can skip the extra blob HEAD check.
+const EXACT_SKIP_HEAD_MS = { rama: 3 * 24 * 60 * 60 * 1000, main: 15 * 24 * 60 * 60 * 1000 } as const;
 
 interface ArchiveManifest {
   v: 1;
@@ -118,18 +135,52 @@ async function blobExists(c: Context<AppEnv>, prefix: string, manifest: ArchiveM
   return head !== null && head.size === manifest.size;
 }
 
+function manifestFreshForBlob(manifest: ArchiveManifest, source: ReadSource): boolean {
+  const uploadedAt = Date.parse(manifest.uploadedAt);
+  if (!Number.isFinite(uploadedAt)) return false;
+  const limit = source === "main" ? EXACT_SKIP_HEAD_MS.main : EXACT_SKIP_HEAD_MS.rama;
+  const age = Date.now() - uploadedAt;
+  return age > -60_000 && age < limit;
+}
+
 async function exactArchiveHit(
   c: Context<AppEnv>,
   layout: TierLayout,
   encodedKey: string,
 ): Promise<{ manifest: ArchiveManifest; source: ReadSource } | null> {
-  const found = await getWithFallback(c.env.CACHE, layout, `keys/${encodedKey}`, timer(c));
+  const found = await getWithFallback(c.env.CACHE, layout, `keys/${encodedKey}`, timer(c), waitUntilOf(c));
   if (!found) return null;
   const manifest = await readManifest(found.object);
   if (!manifest) return null;
-  const prefix = sourcePrefix(layout, found.source);
-  if (!(await blobExists(c, prefix, manifest))) return null;
+  if (!manifestFreshForBlob(manifest, found.source)) {
+    const prefix = sourcePrefix(layout, found.source);
+    if (!(await blobExists(c, prefix, manifest))) return null;
+  }
   return { manifest, source: found.source };
+}
+
+async function listPrefixObjects(
+  c: Context<AppEnv>,
+  prefix: string,
+  source: ReadSource,
+  encodedPrefix: string,
+): Promise<{ prefix: string; source: ReadSource; objects: R2Object[] }> {
+  const objects: R2Object[] = [];
+  let cursor: string | undefined;
+  for (let page = 0; page < MAX_LIST_PAGES; page++) {
+    const listed: R2Objects = await timer(c)(`r2-${source}`, () =>
+      c.env.CACHE.list({
+        prefix: `${prefix}keys/${encodedPrefix}`,
+        limit: 1000,
+        ...(cursor === undefined ? {} : { cursor }),
+      }),
+    );
+    objects.push(...listed.objects);
+    if (!listed.truncated) break;
+    cursor = listed.cursor;
+  }
+  objects.sort((a, b) => b.uploaded.getTime() - a.uploaded.getTime());
+  return { prefix, source, objects };
 }
 
 async function prefixArchiveHit(
@@ -137,24 +188,12 @@ async function prefixArchiveHit(
   layout: TierLayout,
   encodedPrefix: string,
 ): Promise<{ manifest: ArchiveManifest; source: ReadSource } | null> {
-  // Restore keys are ordered. Within each prefix, the branch wins over main/; within one
-  // tier prefix the newest valid manifest wins, skipping dangling ones (lifecycle skew).
-  for (const { prefix, source } of layout.read) {
-    const objects: R2Object[] = [];
-    let cursor: string | undefined;
-    for (let page = 0; page < MAX_LIST_PAGES; page++) {
-      const listed: R2Objects = await timer(c)(`r2-${source}`, () =>
-        c.env.CACHE.list({
-          prefix: `${prefix}keys/${encodedPrefix}`,
-          limit: 1000,
-          ...(cursor === undefined ? {} : { cursor }),
-        }),
-      );
-      objects.push(...listed.objects);
-      if (!listed.truncated) break;
-      cursor = listed.cursor;
-    }
-    objects.sort((a, b) => b.uploaded.getTime() - a.uploaded.getTime());
+  // List all readable tiers concurrently, then inspect candidates in strict `layout.read`
+  // priority order (own > base > main), newest valid manifest first.
+  const listedByTier = await Promise.all(
+    layout.read.map(({ prefix, source }) => listPrefixObjects(c, prefix, source, encodedPrefix)),
+  );
+  for (const { prefix, source, objects } of listedByTier) {
     for (const object of objects) {
       const body = await timer(c)(`r2-${source}`, () => c.env.CACHE.get(object.key));
       if (!body) continue;
@@ -367,7 +406,7 @@ async function verifiedUpload(c: Context<AppEnv>, mode: UploadMode): Promise<{ c
   if (!claims || claims.mode !== mode) throw unauthorized();
 
   const session = c.get("session");
-  const sessionBranchKey = await branchKey(session.branch);
+  const sessionBranchKey = await cachedBranchKey(session.branch);
   const identityMatches =
     claims.repoId === session.repoId &&
     claims.tier === session.tier &&
@@ -390,16 +429,32 @@ function contentLength(c: Context<AppEnv>): number {
   return Number(declared);
 }
 
-function parseRange(header: string, size: number): { offset: number; end: number; length: number } {
+interface ParsedRangeRequest {
+  offset: number;
+  end: number | null;
+}
+
+function parseRangeRequest(header: string): ParsedRangeRequest {
   if (header.includes(",")) throw rangeNotSatisfiable();
   const match = /^bytes=([0-9]+)-([0-9]*)$/u.exec(header.trim());
   if (!match) throw rangeNotSatisfiable();
   const offset = Number(match[1]);
-  let end = match[2] === "" ? size - 1 : Number(match[2]);
-  if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(end)) throw rangeNotSatisfiable();
-  end = Math.min(end, size - 1);
-  if (offset >= size || offset > end) throw rangeNotSatisfiable();
-  return { offset, end, length: end - offset + 1 };
+  const end = match[2] === "" ? null : Number(match[2]);
+  if (!Number.isSafeInteger(offset) || (end !== null && !Number.isSafeInteger(end))) throw rangeNotSatisfiable();
+  if (end !== null && offset > end) throw rangeNotSatisfiable();
+  return { offset, end };
+}
+
+function parseRange(header: string, size: number): { offset: number; end: number; length: number } {
+  const parsed = parseRangeRequest(header);
+  const end = Math.min(parsed.end ?? size - 1, size - 1);
+  if (parsed.offset >= size || parsed.offset > end) throw rangeNotSatisfiable();
+  return { offset: parsed.offset, end, length: end - parsed.offset + 1 };
+}
+
+function isR2RangeError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /\b10039\b|not satisfiable|invalid range/iu.test(message);
 }
 
 function completeParts(body: unknown, partCount: number): R2UploadedPart[] {
@@ -465,51 +520,165 @@ export function archiveRoutes() {
     const layout = await tierLayout(session, "archive");
     const prefix = sourcePrefix(layout, source);
     const key = `${prefix}blobs/${blobId}`;
-
+    const origin = requestOrigin(c);
     const rangeHeader = c.req.header("range");
-    let range: { offset: number; end: number; length: number } | null = null;
-    let totalSize: number | null = null;
-    let head: R2Object | null = null;
-    if (c.req.method === "HEAD" || rangeHeader !== undefined) {
-      head = await timer(c)(`r2-${source}`, () => c.env.CACHE.head(key));
-      if (!head) throw notFound();
-      totalSize = head.size;
-      if (rangeHeader !== undefined) range = parseRange(rangeHeader, head.size);
-    }
+    const rangeReq = rangeHeader !== undefined ? parseRangeRequest(rangeHeader) : null;
 
     if (c.req.method === "HEAD") {
-      const length = range?.length ?? head!.size;
+      if (rangeReq === null) {
+        const edge = await matchEdgeCache(origin, key);
+        if (edge) {
+          const headers = clientHeadersFromEdge(edge);
+          discardEdgeResponse(c, edge);
+          return c.body(null, 200, headers);
+        }
+      } else if (rangeReq.end !== null && rangeReq.end - rangeReq.offset + 1 <= MAX_EDGE_CACHE_BYTES) {
+        const edge = await matchEdgeCache(origin, key, { offset: rangeReq.offset, end: rangeReq.end });
+        if (edge) {
+          const headers = clientHeadersFromEdge(edge);
+          discardEdgeResponse(c, edge);
+          return c.body(null, 206, headers);
+        }
+      }
+      const head = await timer(c)(`r2-${source}`, () => c.env.CACHE.head(key));
+      if (!head) throw notFound();
+      const range = rangeHeader !== undefined ? parseRange(rangeHeader, head.size) : null;
+      const length = range?.length ?? head.size;
       const headers: Record<string, string> = {
         "content-type": "application/octet-stream",
         "content-length": String(length),
         "accept-ranges": "bytes",
       };
-      if (range) headers["content-range"] = `bytes ${range.offset}-${range.end}/${totalSize}`;
+      if (head.httpEtag) headers.etag = head.httpEtag;
+      if (range) headers["content-range"] = `bytes ${range.offset}-${range.end}/${head.size}`;
       return c.body(null, range ? 206 : 200, headers);
     }
 
+    const recordBlobHit = (writerKind: string, size: number, offset: number) => {
+      if (offset === 0 && c.req.header("x-archive-retry") !== "1") {
+        recordCacheEvent(c, {
+          protocol: "archive",
+          result: readResult(session, source),
+          writerKind,
+          bytes: size,
+          durationMs: 0,
+        });
+      }
+    };
+
+    // Bounded Range GET (`bytes=start-end`): skip the redundant CACHE.head and go straight
+    // to edge cache or ranged CACHE.get (R2 returns full `object.size` even on ranged get).
+    if (rangeReq !== null && rangeReq.end !== null) {
+      const reqLength = rangeReq.end - rangeReq.offset + 1;
+      const edgeRange = reqLength <= MAX_EDGE_CACHE_BYTES ? { offset: rangeReq.offset, end: rangeReq.end } : undefined;
+      if (edgeRange) {
+        const edge = await matchEdgeCache(origin, key, edgeRange);
+        if (edge) {
+          const edgeMeta = readEdgeMeta(edge);
+          recordBlobHit(edgeMeta.writerKind, edgeMeta.totalSize ?? edgeMeta.contentLength, rangeReq.offset);
+          return c.body(edgeResponseBody(edge), 206, clientHeadersFromEdge(edge));
+        }
+      }
+      let object: R2ObjectBody | null;
+      try {
+        object = await timer(c)(`r2-${source}`, () =>
+          c.env.CACHE.get(key, { range: { offset: rangeReq.offset, length: reqLength } }),
+        );
+      } catch (error) {
+        if (isR2RangeError(error)) throw rangeNotSatisfiable();
+        const head = await c.env.CACHE.head(key).catch(() => null);
+        if (head && rangeReq.offset >= head.size) throw rangeNotSatisfiable();
+        throw error;
+      }
+      if (!object) throw notFound();
+      if (rangeReq.offset >= object.size) {
+        safeWaitUntil(c, object.body.cancel());
+        throw rangeNotSatisfiable();
+      }
+      const end = Math.min(rangeReq.end, object.size - 1);
+      const length = end - rangeReq.offset + 1;
+      if (length <= 0) {
+        safeWaitUntil(c, object.body.cancel());
+        throw rangeNotSatisfiable();
+      }
+      const writerKind = object.customMetadata?.[META_WRITER] ?? "";
+      recordBlobHit(writerKind, object.size, rangeReq.offset);
+      const headers: Record<string, string> = {
+        "content-type": "application/octet-stream",
+        "content-length": String(length),
+        "accept-ranges": "bytes",
+        "content-range": `bytes ${rangeReq.offset}-${end}/${object.size}`,
+      };
+      if (object.httpEtag) headers.etag = object.httpEtag;
+      const body =
+        edgeRange && length <= MAX_EDGE_CACHE_BYTES
+          ? cacheAndTee(c, key, object.body, length, headers, { writerKind, totalSize: object.size }, edgeRange, origin)
+          : object.body;
+      return c.body(body, 206, headers);
+    }
+
+    // Unranged GET: check edge cache first, then full R2 GET.
+    if (rangeReq === null) {
+      const edge = await matchEdgeCache(origin, key);
+      if (edge) {
+        const edgeMeta = readEdgeMeta(edge);
+        recordBlobHit(edgeMeta.writerKind, edgeMeta.totalSize ?? edgeMeta.contentLength, 0);
+        return c.body(edgeResponseBody(edge), 200, clientHeadersFromEdge(edge));
+      }
+      const object = await timer(c)(`r2-${source}`, () => c.env.CACHE.get(key));
+      if (!object) throw notFound();
+      const writerKind = object.customMetadata?.[META_WRITER] ?? "";
+      recordBlobHit(writerKind, object.size, 0);
+      const headers: Record<string, string> = {
+        "content-type": "application/octet-stream",
+        "content-length": String(object.size),
+        "accept-ranges": "bytes",
+      };
+      if (object.httpEtag) headers.etag = object.httpEtag;
+      const body = cacheAndTee(
+        c,
+        key,
+        object.body,
+        object.size,
+        headers,
+        { writerKind, totalSize: object.size },
+        undefined,
+        origin,
+      );
+      return c.body(body, 200, headers);
+    }
+
+    // Open-ended Range GET (`bytes=start-`): need HEAD first to know total size.
+    const head = await timer(c)(`r2-${source}`, () => c.env.CACHE.head(key));
+    if (!head) throw notFound();
+    const range = parseRange(rangeHeader!, head.size);
+    const edgeRange = range.length <= MAX_EDGE_CACHE_BYTES ? { offset: range.offset, end: range.end } : undefined;
+    if (edgeRange) {
+      const edge = await matchEdgeCache(origin, key, edgeRange);
+      if (edge) {
+        const edgeMeta = readEdgeMeta(edge);
+        recordBlobHit(edgeMeta.writerKind, edgeMeta.totalSize ?? head.size, range.offset);
+        return c.body(edgeResponseBody(edge), 206, clientHeadersFromEdge(edge));
+      }
+    }
     const object = await timer(c)(`r2-${source}`, () =>
-      range ? c.env.CACHE.get(key, { range: { offset: range.offset, length: range.length } }) : c.env.CACHE.get(key),
+      c.env.CACHE.get(key, { range: { offset: range.offset, length: range.length } }),
     );
     if (!object) throw notFound();
-    const size = totalSize ?? object.size;
-    const metadata = object.customMetadata ?? head?.customMetadata ?? {};
-    if ((!range || range.offset === 0) && c.req.header("x-archive-retry") !== "1") {
-      recordCacheEvent(c, {
-        protocol: "archive",
-        result: readResult(session, source),
-        writerKind: metadata[META_WRITER] ?? "",
-        bytes: size,
-        durationMs: 0,
-      });
-    }
+    const metadata = object.customMetadata ?? head.customMetadata ?? {};
+    const writerKind = metadata[META_WRITER] ?? "";
+    recordBlobHit(writerKind, head.size, range.offset);
     const headers: Record<string, string> = {
       "content-type": "application/octet-stream",
-      "content-length": String(range?.length ?? object.size),
+      "content-length": String(range.length),
       "accept-ranges": "bytes",
+      "content-range": `bytes ${range.offset}-${range.end}/${head.size}`,
     };
-    if (range) headers["content-range"] = `bytes ${range.offset}-${range.end}/${size}`;
-    return c.body(object.body, range ? 206 : 200, headers);
+    if (object.httpEtag ?? head.httpEtag) headers.etag = object.httpEtag ?? head.httpEtag;
+    const body = edgeRange
+      ? cacheAndTee(c, key, object.body, range.length, headers, { writerKind, totalSize: head.size }, edgeRange, origin)
+      : object.body;
+    return c.body(body, 206, headers);
   });
 
   app.post("/v1/archive/uploads", async (c) => {
@@ -551,7 +720,7 @@ export function archiveRoutes() {
 
     const blobId = crypto.randomUUID();
     const blobKey = `${writePrefix}blobs/${blobId}`;
-    const sessionBranchKey = await branchKey(session.branch);
+    const sessionBranchKey = await cachedBranchKey(session.branch);
     let uploadId: string | undefined;
     if (mode === "multipart") {
       const multipart = await timer(c)("r2-multipart", () =>

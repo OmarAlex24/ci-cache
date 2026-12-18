@@ -1,5 +1,6 @@
 // CICA0001 framing, zstd compression and safe tar extraction. Zero dependencies; Node 24+.
 import { spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -76,6 +77,109 @@ function frameHeader(rootId, length) {
   return header;
 }
 
+/** O(1)-amortized chunk queue avoiding quadratic Buffer.concat during streaming framing/parsing. */
+class ByteQueue {
+  constructor() {
+    this.chunks = [];
+    this.head = 0;
+    this.headOffset = 0;
+    this.length = 0;
+  }
+
+  push(chunk) {
+    if (chunk.length === 0) return;
+    this.chunks.push(chunk);
+    this.length += chunk.length;
+  }
+
+  /** Consumes exactly `size` bytes as a contiguous Buffer (zero-copy when within one chunk). */
+  take(size) {
+    if (size === 0) return Buffer.alloc(0);
+    const first = this.chunks[this.head];
+    const avail = first.length - this.headOffset;
+    if (avail >= size) {
+      const out =
+        this.headOffset === 0 && size === first.length
+          ? first
+          : first.subarray(this.headOffset, this.headOffset + size);
+      this.headOffset += size;
+      this.length -= size;
+      if (this.headOffset === first.length) {
+        this.chunks[this.head] = null;
+        this.head += 1;
+        this.headOffset = 0;
+        this.compact();
+      }
+      return out;
+    }
+    const out = Buffer.allocUnsafe(size);
+    let written = 0;
+    while (written < size) {
+      const current = this.chunks[this.head];
+      const currentAvail = current.length - this.headOffset;
+      const copyLen = Math.min(size - written, currentAvail);
+      current.copy(out, written, this.headOffset, this.headOffset + copyLen);
+      written += copyLen;
+      this.headOffset += copyLen;
+      this.length -= copyLen;
+      if (this.headOffset === current.length) {
+        this.chunks[this.head] = null;
+        this.head += 1;
+        this.headOffset = 0;
+      }
+    }
+    this.compact();
+    return out;
+  }
+
+  /** Consumes up to `maxBytes` from the head chunk without copying. */
+  takeChunk(maxBytes) {
+    const first = this.chunks[this.head];
+    const avail = first.length - this.headOffset;
+    const size = Math.min(maxBytes, avail);
+    const out =
+      this.headOffset === 0 && size === first.length
+        ? first
+        : first.subarray(this.headOffset, this.headOffset + size);
+    this.headOffset += size;
+    this.length -= size;
+    if (this.headOffset === first.length) {
+      this.chunks[this.head] = null;
+      this.head += 1;
+      this.headOffset = 0;
+      this.compact();
+    }
+    return out;
+  }
+
+  /** Consumes and returns all remaining slices without copying. */
+  drainAll() {
+    const out = [];
+    while (this.head < this.chunks.length) {
+      const current = this.chunks[this.head];
+      out.push(this.headOffset === 0 ? current : current.subarray(this.headOffset));
+      this.chunks[this.head] = null;
+      this.head += 1;
+      this.headOffset = 0;
+    }
+    this.chunks.length = 0;
+    this.head = 0;
+    this.length = 0;
+    return out;
+  }
+
+  compact() {
+    if (this.head === this.chunks.length) {
+      this.chunks.length = 0;
+      this.head = 0;
+      this.headOffset = 0;
+    } else if (this.head >= 64 && this.head * 2 >= this.chunks.length) {
+      this.chunks = this.chunks.slice(this.head);
+      this.head = 0;
+    }
+  }
+}
+
 /** Creates a CICA0001 archive at archivePath and returns its bytes, SHA-256 and frame manifest. */
 export async function createArchive({ roots, archivePath, compressionLevel: levelInput = 3, uncompressedBytes = 0, partBytes = 32 * 1024 * 1024 }) {
   const level = compressionLevel(levelInput);
@@ -92,20 +196,25 @@ export async function createArchive({ roots, archivePath, compressionLevel: leve
   const compressor = zstdCompressor(level);
   const output = fs.createWriteStream(archivePath);
   const piped = pipeline(compressor.output, output);
-  const hashState = { full: null, parts: [] };
-  const crypto = await import("node:crypto");
-  hashState.full = crypto.createHash("sha256");
-  let carry = Buffer.alloc(0);
+  const hashState = { full: crypto.createHash("sha256"), parts: [] };
+  let partRemaining = partBytes;
+  let partHasBytes = false;
   let partHash = crypto.createHash("sha256");
   compressor.output.on("data", (chunk) => {
     hashState.full.update(chunk);
-    carry = carry.length === 0 ? chunk : Buffer.concat([carry, chunk]);
-    while (carry.length >= partBytes) {
-      const part = carry.subarray(0, partBytes);
-      partHash.update(part);
-      hashState.parts.push(partHash.digest("hex"));
-      partHash = crypto.createHash("sha256");
-      carry = carry.subarray(part.length);
+    let offset = 0;
+    while (offset < chunk.length) {
+      const take = Math.min(partRemaining, chunk.length - offset);
+      partHash.update(offset === 0 && take === chunk.length ? chunk : chunk.subarray(offset, offset + take));
+      partHasBytes = true;
+      offset += take;
+      partRemaining -= take;
+      if (partRemaining === 0) {
+        hashState.parts.push(partHash.digest("hex"));
+        partHash = crypto.createHash("sha256");
+        partRemaining = partBytes;
+        partHasBytes = false;
+      }
     }
   });
 
@@ -123,19 +232,24 @@ export async function createArchive({ roots, archivePath, compressionLevel: leve
       });
       tar.stderr.on("data", (chunk) => stderr.push(chunk));
       const exited = childExit(tar, stderr);
-      let pending = Buffer.alloc(0);
+      const pending = new ByteQueue();
       for await (const chunk of tar.stdout) {
-        pending = pending.length === 0 ? chunk : Buffer.concat([pending, chunk]);
+        pending.push(chunk);
         while (pending.length >= FRAME_CHUNK_BYTES) {
-          const frame = pending.subarray(0, FRAME_CHUNK_BYTES);
-          pending = pending.subarray(frame.length);
-          await writeAsync(compressor.input, frameHeader(root.id, frame.length));
-          await writeAsync(compressor.input, frame);
+          await writeAsync(compressor.input, frameHeader(root.id, FRAME_CHUNK_BYTES));
+          let remaining = FRAME_CHUNK_BYTES;
+          while (remaining > 0) {
+            const slice = pending.takeChunk(remaining);
+            remaining -= slice.length;
+            await writeAsync(compressor.input, slice);
+          }
         }
       }
       if (pending.length > 0) {
         await writeAsync(compressor.input, frameHeader(root.id, pending.length));
-        await writeAsync(compressor.input, pending);
+        for (const slice of pending.drainAll()) {
+          await writeAsync(compressor.input, slice);
+        }
       }
       await exited;
     }
@@ -146,8 +260,7 @@ export async function createArchive({ roots, archivePath, compressionLevel: leve
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
-  if (carry.length > 0) {
-    partHash.update(carry);
+  if (partHasBytes) {
     hashState.parts.push(partHash.digest("hex"));
   }
   const size = fs.statSync(archivePath).size;
@@ -225,7 +338,7 @@ class TarSanitizer extends Transform {
   constructor(rootName) {
     super();
     this.rootName = rootName;
-    this.buffer = Buffer.alloc(0);
+    this.queue = new ByteQueue();
     this.state = "header";
     this.payloadRemaining = 0;
     this.metaHeader = null;
@@ -239,7 +352,7 @@ class TarSanitizer extends Transform {
   }
 
   _transform(chunk, _encoding, callback) {
-    this.buffer = this.buffer.length === 0 ? chunk : Buffer.concat([this.buffer, chunk]);
+    this.queue.push(chunk);
     try {
       this.process();
       callback();
@@ -250,49 +363,41 @@ class TarSanitizer extends Transform {
 
   _flush(callback) {
     try {
-      if (this.state !== "eof" && (this.buffer.length !== 0 || this.state !== "header")) throw new Error("truncated tar stream");
+      if (this.state !== "eof" && (this.queue.length !== 0 || this.state !== "header")) throw new Error("truncated tar stream");
       callback();
     } catch (error) {
       callback(error);
     }
   }
 
-  take(length) {
-    const out = this.buffer.subarray(0, length);
-    this.buffer = this.buffer.subarray(length);
-    return out;
-  }
-
   process() {
     for (;;) {
       if (this.state === "eof") {
-        if (this.buffer.length) {
-          this.push(this.buffer);
-          this.buffer = Buffer.alloc(0);
-        }
+        for (const slice of this.queue.drainAll()) this.push(slice);
         return;
       }
       if (this.state === "payload") {
-        if (this.buffer.length === 0) return;
-        const amount = Math.min(this.payloadRemaining, this.buffer.length);
-        this.push(this.take(amount));
-        this.payloadRemaining -= amount;
+        if (this.queue.length === 0) return;
+        const slice = this.queue.takeChunk(this.payloadRemaining);
+        this.push(slice);
+        this.payloadRemaining -= slice.length;
         if (this.payloadRemaining === 0) this.state = "header";
         continue;
       }
       if (this.state === "meta") {
         const padded = Math.ceil(this.metaSize / 512) * 512;
-        if (this.buffer.length < padded) return;
-        const payload = this.take(padded).subarray(0, this.metaSize);
+        if (this.queue.length < padded) return;
+        const rawMeta = this.queue.take(padded);
+        const payload = rawMeta.subarray(0, this.metaSize);
         this.readMetadata(this.metaType, payload);
         this.push(this.metaHeader);
-        this.push(Buffer.concat([payload, Buffer.alloc(padded - this.metaSize)]));
+        this.push(rawMeta);
         this.metaHeader = null;
         this.state = "header";
         continue;
       }
-      if (this.buffer.length < 512) return;
-      const header = Buffer.from(this.take(512));
+      if (this.queue.length < 512) return;
+      const header = Buffer.from(this.queue.take(512));
       if (header.every((byte) => byte === 0)) {
         this.push(header);
         this.state = "eof";
@@ -388,20 +493,36 @@ function zstdDecompressor(archivePath) {
 class FrameReader {
   constructor(stream) {
     this.iterator = stream[Symbol.asyncIterator]();
-    this.buffer = Buffer.alloc(0);
+    this.queue = new ByteQueue();
     this.ended = false;
   }
 
-  async read(length) {
-    while (this.buffer.length < length && !this.ended) {
+  async fill(minBytes) {
+    while (this.queue.length < minBytes && !this.ended) {
       const next = await this.iterator.next();
       if (next.done) this.ended = true;
-      else this.buffer = this.buffer.length === 0 ? next.value : Buffer.concat([this.buffer, next.value]);
+      else this.queue.push(next.value);
     }
-    if (this.buffer.length < length) throw new Error("truncated CICA0001 archive");
-    const out = this.buffer.subarray(0, length);
-    this.buffer = this.buffer.subarray(length);
-    return out;
+  }
+
+  async read(length) {
+    await this.fill(length);
+    if (this.queue.length < length) throw new Error("truncated CICA0001 archive");
+    return this.queue.take(length);
+  }
+
+  /** Streams `length` bytes slice-by-slice without copying into an intermediate Buffer. */
+  async stream(length, sink) {
+    let remaining = length;
+    while (remaining > 0) {
+      if (this.queue.length === 0) {
+        await this.fill(1);
+        if (this.queue.length === 0) throw new Error("truncated CICA0001 archive");
+      }
+      const slice = this.queue.takeChunk(remaining);
+      remaining -= slice.length;
+      if (sink) await sink(slice);
+    }
   }
 }
 
@@ -467,8 +588,7 @@ export async function extractArchive(archivePath, options = {}) {
         active = await startRoot(id);
         activeRoot = id;
       }
-      const chunk = await reader.read(length);
-      if (active) await writeAsync(active.sanitizer, chunk);
+      await reader.stream(length, active ? (chunk) => writeAsync(active.sanitizer, chunk) : null);
     }
     await closeExtraction(active);
     await decompress.done;

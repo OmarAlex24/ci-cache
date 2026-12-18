@@ -10,6 +10,17 @@ import { resolveRoots } from "./roots.mjs";
 
 const PART_HASH_BYTES = 32 * 1024 * 1024;
 const CONCURRENCY = 4;
+const CONTROL_TIMEOUT_MS = 30_000;
+const TRANSFER_TIMEOUT_MS = 120_000;
+
+function timeoutMs(env, name, fallback) {
+  const raw = Number(env?.[name]);
+  return Number.isFinite(raw) && raw > 0 ? raw : fallback;
+}
+
+function timeoutSignal(ms) {
+  return AbortSignal.timeout(ms);
+}
 
 export async function sha256File(file) {
   const hash = crypto.createHash("sha256");
@@ -74,43 +85,40 @@ function parseLines(value) {
   return String(value ?? "").split(/[\r\n,]+/u).map((line) => line.trim()).filter(Boolean);
 }
 
-async function fetchWithBody(session, pathName, { method, token, body, length, extraHeaders = {} }) {
+async function fetchWithBody(session, pathName, { method, token, body, length, extraHeaders = {}, signal }) {
   return apiFetch(session, pathName, {
     method,
     headers: { "content-length": String(length), "x-upload-token": token, ...extraHeaders },
     body,
     duplex: "half",
+    ...(signal ? { signal } : {}),
   });
 }
 
-async function readPart(file, offset, length) {
-  const handle = await fs.promises.open(file, "r");
-  try {
-    const buffer = Buffer.allocUnsafe(length);
-    let done = 0;
-    while (done < length) {
-      const { bytesRead } = await handle.read(buffer, done, length - done, offset + done);
-      if (bytesRead === 0) throw new Error("short read while uploading an archive part");
-      done += bytesRead;
-    }
-    return buffer;
-  } finally {
-    await handle.close();
+async function readPartFromHandle(handle, offset, length) {
+  const buffer = Buffer.allocUnsafe(length);
+  let done = 0;
+  while (done < length) {
+    const { bytesRead } = await handle.read(buffer, done, length - done, offset + done);
+    if (bytesRead === 0) throw new Error("short read while reading an archive part");
+    done += bytesRead;
   }
+  return buffer;
 }
 
-async function uploadPartWithRetries(session, token, file, partNumber, partSize, size) {
+async function uploadPartWithRetries(session, token, handle, partNumber, partSize, size, transferTimeout) {
   const offset = (partNumber - 1) * partSize;
   const length = Math.min(partSize, size - offset);
   let lastError;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      const body = await readPart(file, offset, length);
+      const body = await readPartFromHandle(handle, offset, length);
       const response = await fetchWithBody(session, `/v1/archive/uploads/parts/${partNumber}`, {
         method: "PUT",
         token,
         body,
         length,
+        signal: timeoutSignal(transferTimeout),
       });
       return await response.json();
     } catch (error) {
@@ -120,9 +128,13 @@ async function uploadPartWithRetries(session, token, file, partNumber, partSize,
   throw lastError;
 }
 
-async function abortMultipart(session, token) {
+async function abortMultipart(session, token, controlTimeout) {
   try {
-    await apiFetch(session, "/v1/archive/uploads", { method: "DELETE", headers: { "x-upload-token": token } });
+    await apiFetch(session, "/v1/archive/uploads", {
+      method: "DELETE",
+      headers: { "x-upload-token": token },
+      signal: timeoutSignal(controlTimeout),
+    });
   } catch {
     // Best effort: the abort-mpu-1d lifecycle rule is the backstop.
   }
@@ -131,26 +143,49 @@ async function abortMultipart(session, token) {
 export async function saveArchive({ key, pathInput, compressionLevel = 3, url = "", audience = "ci-cache", workspace, env = process.env, log = console.log }) {
   const started = Date.now();
   if (!key) throw new Error("key is required");
-  const resolved = resolveRoots(pathInput, { workspace, env, log });
-  if (resolved.roots.every((root) => root.entries.length === 0)) {
-    log("ci-cache archive: no files match; skipping save");
-    return finalize({ action: "save", key, started, env, status: "skipped", bytes: 0 });
-  }
-  fs.mkdirSync(tempBase(env), { recursive: true });
-  const dir = fs.mkdtempSync(path.join(tempBase(env), "ci-cache-archive-save-"));
-  const archivePath = path.join(dir, "archive.cica");
+  const controlTimeout = timeoutMs(env, "CI_CACHE_ARCHIVE_CONTROL_TIMEOUT_MS", CONTROL_TIMEOUT_MS);
+  const transferTimeout = timeoutMs(env, "CI_CACHE_ARCHIVE_TRANSFER_TIMEOUT_MS", TRANSFER_TIMEOUT_MS);
+  let dir = null;
   let size = 0;
   try {
+    const session = await getSession({ url, audience, env });
+    // Pre-check whether the exact key already exists in the session's writable tier before
+    // walking the filesystem and running tar + zstd.
+    if (session.tier === "rama" || session.tier === "main") {
+      const ownSource = session.tier === "main" ? "main" : "own";
+      const existing = await apiJson(
+        session,
+        "/v1/archive/resolve",
+        { key, restoreKeys: [], lookupOnly: true },
+        { signal: timeoutSignal(controlTimeout) },
+      );
+      if (existing.hit === true && existing.exactMatch === true && existing.source === ownSource) {
+        log("ci-cache archive: exists; no bytes compressed or uploaded");
+        return finalize({ action: "save", key, started, env, status: "exists", tier: session.tier, bytes: 0 });
+      }
+    }
+    const resolved = resolveRoots(pathInput, { workspace, env, log });
+    if (resolved.roots.every((root) => root.entries.length === 0)) {
+      log("ci-cache archive: no files match; skipping save");
+      return finalize({ action: "save", key, started, env, status: "skipped", bytes: 0 });
+    }
+    fs.mkdirSync(tempBase(env), { recursive: true });
+    dir = fs.mkdtempSync(path.join(tempBase(env), "ci-cache-archive-save-"));
+    const archivePath = path.join(dir, "archive.cica");
     const archive = await createArchive({ roots: resolved.roots, archivePath, compressionLevel, uncompressedBytes: resolved.uncompressedBytes, partBytes: partHashBytes(env) });
     size = archive.size;
-    const session = await getSession({ url, audience, env });
-    const upload = await apiJson(session, "/v1/archive/uploads", {
-      key,
-      size: archive.size,
-      sha256: archive.sha256,
-      partSha256s: archive.partSha256s,
-      uncompressedBytes: resolved.uncompressedBytes,
-    });
+    const upload = await apiJson(
+      session,
+      "/v1/archive/uploads",
+      {
+        key,
+        size: archive.size,
+        sha256: archive.sha256,
+        partSha256s: archive.partSha256s,
+        uncompressedBytes: resolved.uncompressedBytes,
+      },
+      { signal: timeoutSignal(controlTimeout) },
+    );
     if (upload.status === "exists" || upload.status === "deduplicated") {
       log(`ci-cache archive: ${upload.status}; no bytes uploaded`);
       return finalize({ action: "save", key, started, env, status: upload.status, tier: session.tier, bytes: 0 });
@@ -162,17 +197,26 @@ export async function saveArchive({ key, pathInput, compressionLevel = 3, url = 
         token: upload.uploadToken,
         body: fs.createReadStream(archivePath),
         length: archive.size,
+        signal: timeoutSignal(transferTimeout),
       });
     } else {
       const numbers = Array.from({ length: upload.partCount }, (_, index) => index + 1);
+      const handle = await fs.promises.open(archivePath, "r");
       try {
         const parts = await mapLimit(numbers, CONCURRENCY, (partNumber) =>
-          uploadPartWithRetries(session, upload.uploadToken, archivePath, partNumber, upload.partSize, archive.size),
+          uploadPartWithRetries(session, upload.uploadToken, handle, partNumber, upload.partSize, archive.size, transferTimeout),
         );
-        await apiJson(session, "/v1/archive/uploads/complete", { parts }, { headers: { "x-upload-token": upload.uploadToken } });
+        await apiJson(
+          session,
+          "/v1/archive/uploads/complete",
+          { parts },
+          { headers: { "x-upload-token": upload.uploadToken }, signal: timeoutSignal(controlTimeout) },
+        );
       } catch (error) {
-        await abortMultipart(session, upload.uploadToken);
+        await abortMultipart(session, upload.uploadToken, controlTimeout);
         throw error;
+      } finally {
+        await handle.close();
       }
     }
     log(`ci-cache archive: saved ${key} (${archive.size} bytes compressed)`);
@@ -181,7 +225,7 @@ export async function saveArchive({ key, pathInput, compressionLevel = 3, url = 
     await finalize({ action: "save", key, started, env, status: "error", bytes: size });
     throw error;
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
   }
 }
 
@@ -190,38 +234,44 @@ function availableBytes(directory) {
   return Number(stats.bavail) * Number(stats.bsize);
 }
 
-async function downloadChunk(session, hit, file, index, retryHeader = false) {
+function chunkBounds(hit, index) {
   const count = Array.isArray(hit.partSha256s) && hit.partSha256s.length > 0 ? hit.partSha256s.length : Math.ceil(hit.size / PART_HASH_BYTES);
   const stride = Number.isInteger(hit.partSize) && hit.partSize > 0 ? hit.partSize : Math.ceil(hit.size / count);
   const start = index * stride;
   const end = Math.min(hit.size, start + stride) - 1;
-  const length = end - start + 1;
+  return { start, end, length: end - start + 1 };
+}
+
+async function downloadChunk(session, hit, handle, index, transferTimeout, retryHeader = false) {
+  const { start, end, length } = chunkBounds(hit, index);
   const headers = { range: `bytes=${start}-${end}` };
   if (retryHeader) headers["x-archive-retry"] = "1";
-  const response = await apiFetch(session, `/v1/archive/blobs/${hit.source}/${hit.blobId}`, { headers });
+  const response = await apiFetch(session, `/v1/archive/blobs/${hit.source}/${hit.blobId}`, {
+    headers,
+    signal: timeoutSignal(transferTimeout),
+  });
   if (response.status !== 206) throw new Error(`archive chunk ${index + 1} returned status ${response.status}`);
   const buffer = Buffer.from(await response.arrayBuffer());
   if (buffer.length !== length) throw new Error(`archive chunk ${index + 1} was truncated`);
   const expected = Array.isArray(hit.partSha256s) ? hit.partSha256s[index] : null;
-  if (expected && sha256Buffer(buffer) !== expected) throw new Error(`archive chunk ${index + 1} SHA-256 mismatch`);
-  const handle = await fs.promises.open(file, "r+");
-  try {
-    let written = 0;
-    while (written < buffer.length) {
-      const result = await handle.write(buffer, written, buffer.length - written, start + written);
-      written += result.bytesWritten;
-    }
-  } finally {
-    await handle.close();
+  let chunkHash = null;
+  if (expected) {
+    chunkHash = sha256Buffer(buffer);
+    if (chunkHash !== expected) throw new Error(`archive chunk ${index + 1} SHA-256 mismatch`);
   }
+  let written = 0;
+  while (written < buffer.length) {
+    const result = await handle.write(buffer, written, buffer.length - written, start + written);
+    written += result.bytesWritten;
+  }
+  return { buffer, chunkHash };
 }
 
-async function downloadChunkRetry(session, hit, file, index) {
+async function downloadChunkRetry(session, hit, handle, index, transferTimeout) {
   let lastError;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      await downloadChunk(session, hit, file, index, attempt > 0);
-      return;
+      return await downloadChunk(session, hit, handle, index, transferTimeout, attempt > 0);
     } catch (error) {
       lastError = error;
     }
@@ -232,12 +282,19 @@ async function downloadChunkRetry(session, hit, file, index) {
 export async function restoreArchive({ key, restoreKeys = [], lookupOnly = false, url = "", audience = "ci-cache", workspace, env = process.env, log = console.log }) {
   const started = Date.now();
   if (!key) throw new Error("key is required");
+  const controlTimeout = timeoutMs(env, "CI_CACHE_ARCHIVE_CONTROL_TIMEOUT_MS", CONTROL_TIMEOUT_MS);
+  const transferTimeout = timeoutMs(env, "CI_CACHE_ARCHIVE_TRANSFER_TIMEOUT_MS", TRANSFER_TIMEOUT_MS);
   const session = await getSession({ url, audience, env });
-  const resolved = await apiJson(session, "/v1/archive/resolve", {
-    key,
-    restoreKeys: Array.isArray(restoreKeys) ? restoreKeys : parseLines(restoreKeys),
-    lookupOnly,
-  });
+  const resolved = await apiJson(
+    session,
+    "/v1/archive/resolve",
+    {
+      key,
+      restoreKeys: Array.isArray(restoreKeys) ? restoreKeys : parseLines(restoreKeys),
+      lookupOnly,
+    },
+    { signal: timeoutSignal(controlTimeout) },
+  );
   if (!resolved.hit) {
     log(`ci-cache archive: miss for ${key}`);
     return finalize({ action: "restore", key, started, env, status: "miss", tier: session.tier, bytes: 0, exactMatch: false, sessionTier: session.tier });
@@ -254,11 +311,64 @@ export async function restoreArchive({ key, restoreKeys = [], lookupOnly = false
   try {
     const needed = Number(resolved.size) + Number(resolved.uncompressedBytes ?? 0);
     if (availableBytes(dir) < needed) throw new Error(`not enough disk space to restore the archive (${needed} bytes needed)`);
-    fs.writeFileSync(archivePath, Buffer.alloc(0));
     const chunkCount = Array.isArray(resolved.partSha256s) && resolved.partSha256s.length > 0 ? resolved.partSha256s.length : Math.ceil(resolved.size / PART_HASH_BYTES);
     const chunks = Array.from({ length: chunkCount }, (_, index) => index);
-    await mapLimit(chunks, CONCURRENCY, (index) => downloadChunkRetry(session, resolved, archivePath, index));
-    const actual = await sha256File(archivePath);
+
+    // Compute the full-archive SHA-256 incrementally in memory as chunks finish in order
+    // (avoiding a redundant full re-read of the archive from disk). Out-of-order buffers are
+    // bounded to CONCURRENCY entries; any overflow chunk is read back once from the open handle.
+    let actual;
+    const handle = await fs.promises.open(archivePath, "w+");
+    try {
+      if (chunkCount === 1) {
+        const { buffer, chunkHash } = await downloadChunkRetry(session, resolved, handle, 0, transferTimeout);
+        actual = chunkHash ?? sha256Buffer(buffer);
+      } else {
+        const fullHash = crypto.createHash("sha256");
+        const pendingBuffers = new Map();
+        const spilledToDisk = new Set();
+        let nextHashIndex = 0;
+        let drainChain = Promise.resolve();
+
+        const scheduleDrain = () => {
+          drainChain = drainChain.then(async () => {
+            while (nextHashIndex < chunkCount) {
+              if (pendingBuffers.has(nextHashIndex)) {
+                const buf = pendingBuffers.get(nextHashIndex);
+                pendingBuffers.delete(nextHashIndex);
+                fullHash.update(buf);
+                nextHashIndex += 1;
+              } else if (spilledToDisk.has(nextHashIndex)) {
+                const { start, length } = chunkBounds(resolved, nextHashIndex);
+                const buf = await readPartFromHandle(handle, start, length);
+                spilledToDisk.delete(nextHashIndex);
+                fullHash.update(buf);
+                nextHashIndex += 1;
+              } else {
+                break;
+              }
+            }
+          });
+          return drainChain;
+        };
+
+        await mapLimit(chunks, CONCURRENCY, async (index) => {
+          const { buffer } = await downloadChunkRetry(session, resolved, handle, index, transferTimeout);
+          if (index === nextHashIndex || pendingBuffers.size < CONCURRENCY) {
+            pendingBuffers.set(index, buffer);
+          } else {
+            spilledToDisk.add(index);
+          }
+          await scheduleDrain();
+        });
+        await scheduleDrain();
+        if (nextHashIndex !== chunkCount) throw new Error("archive restore incomplete");
+        actual = fullHash.digest("hex");
+      }
+    } finally {
+      await handle.close();
+    }
+
     if (actual !== resolved.sha256) throw new Error("archive SHA-256 mismatch; refusing to extract");
     await extractArchive(archivePath, { workspace, env, log });
     log(`ci-cache archive: restored ${resolved.matchedKey} (${resolved.size} bytes compressed)`);

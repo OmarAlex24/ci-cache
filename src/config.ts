@@ -104,9 +104,38 @@ function bool(value: string | undefined, fallback: boolean): boolean {
 
 const misconfigured = () => new HttpError(500, "misconfigured", "The service is not configured");
 
+const CONFIG_CACHE_MAX = 64;
+const UNSET = "\u0001";
+const configCache = new Map<string, Config>();
+
+function envFingerprint(env: Env): string {
+  return (
+    `${env.CACHE_AUDIENCE ?? UNSET}\0` +
+    `${env.ALLOWED_OWNERS ?? UNSET}\0` +
+    `${env.MAIN_WRITE_EVENTS ?? UNSET}\0` +
+    `${env.MAIN_REFS ?? UNSET}\0` +
+    `${env.SANDBOX_MAIN_READONLY ?? UNSET}\0` +
+    `${env.SHARED_RAMA_REPOS ?? UNSET}\0` +
+    `${env.SHARED_RAMA_ALLOW_PUBLIC ?? UNSET}\0` +
+    `${env.SESSION_TTL_SECONDS ?? UNSET}\0` +
+    `${env.MAX_ARTIFACT_BYTES ?? UNSET}\0` +
+    `${env.MAX_ARCHIVE_BYTES ?? UNSET}\0` +
+    `${env.ARCHIVE_PART_BYTES ?? UNSET}\0` +
+    `${env.ARCHIVE_SINGLE_MAX_BYTES ?? UNSET}\0` +
+    `${env.METRICS_DATASET ?? UNSET}\0` +
+    `${env.REUSE_ALERT_MIN_WRITES ?? UNSET}\0` +
+    `${env.ARCHIVE_KEEP_GENERATIONS_MAIN ?? UNSET}\0` +
+    `${env.ARCHIVE_KEEP_GENERATIONS_BRANCH ?? UNSET}`
+  );
+}
+
 export function readConfig(env: Env): Config {
+  const key = envFingerprint(env);
+  const cached = configCache.get(key);
+  if (cached !== undefined) return cached;
+
   if (!env.CACHE_AUDIENCE) throw misconfigured();
-  return {
+  const config: Config = {
     audience: env.CACHE_AUDIENCE,
     allowedOwners: list(env.ALLOWED_OWNERS, "", true),
     mainWriteEvents: list(env.MAIN_WRITE_EVENTS, DEFAULT_MAIN_WRITE_EVENTS),
@@ -124,6 +153,12 @@ export function readConfig(env: Env): Config {
     archiveKeepGenerationsMain: nonNegativeInt(env.ARCHIVE_KEEP_GENERATIONS_MAIN, DEFAULT_ARCHIVE_KEEP_GENERATIONS_MAIN),
     archiveKeepGenerationsBranch: nonNegativeInt(env.ARCHIVE_KEEP_GENERATIONS_BRANCH, DEFAULT_ARCHIVE_KEEP_GENERATIONS_BRANCH),
   };
+  if (configCache.size >= CONFIG_CACHE_MAX) {
+    const oldest = configCache.keys().next().value;
+    if (oldest !== undefined) configCache.delete(oldest);
+  }
+  configCache.set(key, config);
+  return config;
 }
 
 export function readSessionSecret(env: Env): string {

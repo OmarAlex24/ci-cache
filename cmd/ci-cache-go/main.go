@@ -25,7 +25,7 @@ import (
 	"time"
 )
 
-var version = "1.3.0"
+var version = "1.3.1"
 
 const (
 	defaultMaxRemoteBytes = 100 * 1024 * 1024
@@ -154,14 +154,69 @@ func loadConfig() config {
 
 // protocolInput keeps json.Decoder's internal buffering coherent while still
 // letting a put body stream without first materializing its base64 string.
+// It preserves a single fixed bufio.Reader (never nesting MultiReader/bufio.Reader).
 type protocolInput struct {
-	reader *bufio.Reader
-	dec    *json.Decoder
+	reader  *bufio.Reader
+	pending []byte
+	dec     *json.Decoder
 }
 
 func newProtocolInput(r io.Reader) *protocolInput {
-	br := bufio.NewReaderSize(r, 64*1024)
-	return &protocolInput{reader: br, dec: json.NewDecoder(br)}
+	p := &protocolInput{reader: bufio.NewReaderSize(r, 64*1024)}
+	p.dec = json.NewDecoder(p)
+	return p
+}
+
+// Read serves reclaimed json.Decoder buffered bytes first, then reads directly
+// from the single underlying bufio.Reader.
+func (p *protocolInput) Read(out []byte) (int, error) {
+	if len(p.pending) > 0 {
+		n := copy(out, p.pending)
+		p.pending = p.pending[n:]
+		if len(p.pending) == 0 {
+			p.pending = nil
+		}
+		return n, nil
+	}
+	return p.reader.Read(out)
+}
+
+func (p *protocolInput) peekSlice() ([]byte, error) {
+	if len(p.pending) > 0 {
+		return p.pending, nil
+	}
+	if p.reader.Buffered() == 0 {
+		if _, err := p.reader.Peek(1); err != nil && p.reader.Buffered() == 0 {
+			return nil, err
+		}
+	}
+	return p.reader.Peek(p.reader.Buffered())
+}
+
+func (p *protocolInput) discard(n int) {
+	if n <= 0 {
+		return
+	}
+	if len(p.pending) > 0 {
+		p.pending = p.pending[n:]
+		if len(p.pending) == 0 {
+			p.pending = nil
+		}
+		return
+	}
+	_, _ = p.reader.Discard(n)
+}
+
+func (p *protocolInput) readByte() (byte, error) {
+	if len(p.pending) > 0 {
+		c := p.pending[0]
+		p.pending = p.pending[1:]
+		if len(p.pending) == 0 {
+			p.pending = nil
+		}
+		return c, nil
+	}
+	return p.reader.ReadByte()
 }
 
 func (p *protocolInput) decode(v any) error {
@@ -169,15 +224,24 @@ func (p *protocolInput) decode(v any) error {
 }
 
 func (p *protocolInput) decodeBody(w io.Writer) (int64, error) {
-	combined := bufio.NewReaderSize(io.MultiReader(p.dec.Buffered(), p.reader), 64*1024)
-	n, err := copyBase64JSONString(combined, w)
-	p.reader = combined
-	p.dec = json.NewDecoder(combined)
+	buffered, err := io.ReadAll(p.dec.Buffered())
+	if err != nil {
+		return 0, err
+	}
+	if len(buffered) > 0 {
+		if len(p.pending) > 0 {
+			p.pending = append(buffered, p.pending...)
+		} else {
+			p.pending = buffered
+		}
+	}
+	n, err := copyBase64JSONString(p, w)
+	p.dec = json.NewDecoder(p)
 	return n, err
 }
 
 type base64StringReader struct {
-	r    *bufio.Reader
+	in   *protocolInput
 	done bool
 }
 
@@ -188,43 +252,62 @@ func (b *base64StringReader) Read(out []byte) (int, error) {
 	if len(out) == 0 {
 		return 0, nil
 	}
-	n := 0
-	for n < len(out) {
-		c, err := b.r.ReadByte()
-		if err != nil {
+	total := 0
+	for total < len(out) {
+		buf, err := b.in.peekSlice()
+		if len(buf) == 0 {
 			if err == io.EOF {
-				return n, io.ErrUnexpectedEOF
+				return total, io.ErrUnexpectedEOF
 			}
-			return n, err
+			return total, err
 		}
-		if c == '"' {
+		avail := len(out) - total
+		if len(buf) > avail {
+			buf = buf[:avail]
+		}
+		quoteIdx := bytes.IndexByte(buf, '"')
+		slashIdx := bytes.IndexByte(buf, '\\')
+		stop := -1
+		if quoteIdx >= 0 && (slashIdx < 0 || quoteIdx < slashIdx) {
+			stop = quoteIdx
+		} else if slashIdx >= 0 {
+			stop = slashIdx
+		}
+		if stop < 0 {
+			n := copy(out[total:], buf)
+			b.in.discard(n)
+			total += n
+			continue
+		}
+		if stop > 0 {
+			n := copy(out[total:], buf[:stop])
+			b.in.discard(n)
+			total += n
+		}
+		if stop == quoteIdx {
+			b.in.discard(1)
 			b.done = true
-			if n == 0 {
-				return 0, io.EOF
-			}
-			return n, io.EOF
+			return total, io.EOF
 		}
-		if c == '\\' {
-			esc, err := b.r.ReadByte()
-			if err != nil {
-				return n, io.ErrUnexpectedEOF
-			}
-			// Go never needs escapes in standard base64. Accept escaped slash only;
-			// anything else is malformed input rather than a cache miss-worthy body.
-			if esc != '/' {
-				return n, fmt.Errorf("unsupported escape in base64 body")
-			}
-			c = '/'
+		b.in.discard(1)
+		esc, escErr := b.in.readByte()
+		if escErr != nil {
+			return total, io.ErrUnexpectedEOF
 		}
-		out[n] = c
-		n++
+		// Go never needs escapes in standard base64. Accept escaped slash only;
+		// anything else is malformed input rather than a cache miss-worthy body.
+		if esc != '/' {
+			return total, fmt.Errorf("unsupported escape in base64 body")
+		}
+		out[total] = '/'
+		total++
 	}
-	return n, nil
+	return total, nil
 }
 
-func skipWhitespace(r *bufio.Reader) (byte, error) {
+func skipWhitespace(p *protocolInput) (byte, error) {
 	for {
-		c, err := r.ReadByte()
+		c, err := p.readByte()
 		if err != nil {
 			return 0, err
 		}
@@ -237,15 +320,15 @@ func skipWhitespace(r *bufio.Reader) (byte, error) {
 	}
 }
 
-func copyBase64JSONString(r *bufio.Reader, w io.Writer) (int64, error) {
-	c, err := skipWhitespace(r)
+func copyBase64JSONString(p *protocolInput, w io.Writer) (int64, error) {
+	c, err := skipWhitespace(p)
 	if err != nil {
 		return 0, err
 	}
 	if c != '"' {
 		return 0, errors.New("put body is not a JSON string")
 	}
-	dec := base64.NewDecoder(base64.StdEncoding, &base64StringReader{r: r})
+	dec := base64.NewDecoder(base64.StdEncoding, &base64StringReader{in: p})
 	return io.Copy(w, dec)
 }
 
@@ -383,7 +466,7 @@ func newRemoteClient(cfg config, stats *cacheStats) *remoteClient {
 		base:        cfg.remoteURL,
 		token:       cfg.token,
 		getClient:   newHTTPClient(48),
-		putClient:   newHTTPClient(32),
+		putClient:   newHTTPClient(40),
 		getSem:      make(chan struct{}, 48),
 		putSem:      make(chan struct{}, 24),
 		smallPutSem: make(chan struct{}, 16),
@@ -689,13 +772,14 @@ func (r *remoteClient) get(l1 string, actionID []byte) (indexEntry, string, bool
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
+		drainResponse(resp)
 		r.noteGetSuccess()
 		return indexEntry{}, "", false
 	}
 	if resp.StatusCode != http.StatusOK {
 		r.stats.remoteErrors.Add(1)
 		r.noteGetStatus(resp.StatusCode)
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+		drainResponse(resp)
 		return indexEntry{}, "", false
 	}
 	encoding := resp.Header.Get("x-go-encoding")
@@ -905,14 +989,13 @@ func (s *cacheServer) handleGet(req cacheRequest) {
 	_ = s.respond(cacheResponse{ID: req.ID, Miss: true})
 }
 
-func (s *cacheServer) consumePut(req cacheRequest, in *protocolInput) (string, [sha256.Size]byte, int64, error) {
-	var zero [sha256.Size]byte
+func (s *cacheServer) consumePut(req cacheRequest, in *protocolInput) (string, int64, error) {
 	if req.BodySize < 0 {
-		return "", zero, 0, errors.New("negative BodySize")
+		return "", 0, errors.New("negative BodySize")
 	}
 	tmp, err := createTempInL1(s.l1)
 	if err != nil {
-		return "", zero, 0, err
+		return "", 0, err
 	}
 	name := tmp.Name()
 	ok := false
@@ -921,30 +1004,22 @@ func (s *cacheServer) consumePut(req cacheRequest, in *protocolInput) (string, [
 			_ = os.Remove(name)
 		}
 	}()
-	hash := sha256.New()
 	var n int64
 	if req.BodySize > 0 {
-		n, err = in.decodeBody(io.MultiWriter(tmp, hash))
+		n, err = in.decodeBody(tmp)
 		if err == nil && n != req.BodySize {
 			err = fmt.Errorf("put body size mismatch: got %d, want %d", n, req.BodySize)
 		}
-	} else {
-		n = 0
-	}
-	if err == nil {
-		err = tmp.Sync()
 	}
 	closeErr := tmp.Close()
 	if err == nil {
 		err = closeErr
 	}
 	if err != nil {
-		return "", zero, 0, err
+		return "", 0, err
 	}
-	var sum [sha256.Size]byte
-	copy(sum[:], hash.Sum(nil))
 	ok = true
-	return name, sum, n, nil
+	return name, n, nil
 }
 
 func (s *cacheServer) finishPut(req cacheRequest, tmp string, size int64) {
@@ -1110,7 +1185,7 @@ func (s *cacheServer) serve(in *protocolInput) error {
 			s.requests.Add(1)
 			go s.handleGet(req)
 		case "put":
-			tmp, _, size, err := s.consumePut(req, in)
+			tmp, size, err := s.consumePut(req, in)
 			if err != nil {
 				_ = s.respond(cacheResponse{ID: req.ID, Err: "could not read cache object"})
 				continue

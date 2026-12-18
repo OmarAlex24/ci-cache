@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { timing } from "hono/timing";
+import { setMetric, timing } from "hono/timing";
 import type { JWTVerifyGetKey } from "jose";
 
 import { archiveRoutes } from "./archive/routes.ts";
@@ -29,7 +29,23 @@ export function createApp(deps: AppDeps) {
   // Server-Timing on every response: `session` (verifying the token), `r2-own`/`r2-main`
   // (each R2 read) and `total` (until the Worker returns the response; the R2 body keeps
   // streaming afterwards, so `total` is the Worker's first byte).
-  app.use(timing({ totalDescription: "" }));
+  // `autoEnd: false` + snapshot avoids Hono's `Timer "r2-main" does not exist!` warning
+  // when a losing concurrent fallback R2 promise settles after the response is returned.
+  app.use(timing({ totalDescription: "", autoEnd: false }));
+  app.use(async (c, next) => {
+    try {
+      await next();
+    } finally {
+      const metric = c.get("metric");
+      if (metric) {
+        const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+        for (const [key, active] of metric.timers) {
+          if (key === "total") continue;
+          setMetric(c, key, Math.max(0, now - active.start), active.description);
+        }
+      }
+    }
+  });
   // Only consulted after a credential was rejected: valid tokens never reach the limiter.
   app.use(limiterMiddleware(deps.rateLimiter ?? limiterFromEnv));
 

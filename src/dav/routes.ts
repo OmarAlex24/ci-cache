@@ -3,7 +3,18 @@ import { Hono, type Context } from "hono";
 import { badRequest, forbidden, HttpError } from "../errors.ts";
 import { recordCacheEvent } from "../metrics/record.ts";
 import { requireSession } from "../session/middleware.ts";
-import { getWithFallback, readResult, tierLayout } from "../storage/tiers.ts";
+import {
+  cacheAndTee,
+  clientHeadersFromEdge,
+  discardEdgeResponse,
+  edgeResponseBody,
+  invalidateEdgeCache,
+  matchEdgeLayout,
+  readEdgeMeta,
+  requestOrigin,
+  waitUntilOf,
+} from "../storage/edge-cache.ts";
+import { getWithFallback, headWithFallback, readResult, tierLayout } from "../storage/tiers.ts";
 import { putStreaming, writablePrefix } from "../storage/upload.ts";
 import { timer } from "../timing.ts";
 import type { AppEnv } from "../types.ts";
@@ -49,6 +60,15 @@ const directoryPropfind = (href: string) =>
   "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>" +
   "</D:response></D:multistatus>";
 
+function davHeaders(object: R2Object): Record<string, string> {
+  const headers: Record<string, string> = {
+    "content-type": "application/octet-stream",
+    "content-length": String(object.size),
+  };
+  if (object.httpEtag) headers.etag = object.httpEtag;
+  return headers;
+}
+
 export function davRoutes() {
   const app = new Hono<AppEnv>();
   const paths = [DAV_PREFIX, `${DAV_PREFIX}/*`];
@@ -60,21 +80,72 @@ export function davRoutes() {
   app.get(`${DAV_PREFIX}/*`, async (c) => {
     const { path, isDir } = davPath(c);
     if (isDir) throw new HttpError(404, "not_found", "Not found");
-    const hit = await getWithFallback(c.env.CACHE, await layoutOf(c), path, timer(c));
-    if (path !== CHECK_OBJECT && c.req.method === "GET") {
+    const layout = await layoutOf(c);
+    const useEdge = path !== CHECK_OBJECT;
+    const origin = requestOrigin(c);
+    const waitUntil = waitUntilOf(c);
+    const edge = useEdge ? await matchEdgeLayout(c, layout, path, origin) : null;
+
+    if (c.req.method === "HEAD") {
+      if (edge && edge.index === 0) {
+        const headers = clientHeadersFromEdge(edge.response);
+        discardEdgeResponse(c, edge.response);
+        return c.body(null, 200, headers);
+      }
+      const r2Layout = edge ? { write: layout.write, read: layout.read.slice(0, edge.index) } : layout;
+      const head = await headWithFallback(c.env.CACHE, r2Layout, path, timer(c), true, waitUntil);
+      if (head) {
+        discardEdgeResponse(c, edge?.response);
+        return c.body(null, 200, davHeaders(head.object));
+      }
+      if (edge) {
+        const headers = clientHeadersFromEdge(edge.response);
+        discardEdgeResponse(c, edge.response);
+        return c.body(null, 200, headers);
+      }
+      return c.body(null, 404);
+    }
+
+    const session = c.get("session");
+    const serveEdge = (matched: NonNullable<typeof edge>) => {
+      const edgeMeta = readEdgeMeta(matched.response);
       recordCacheEvent(c, {
         protocol: "sccache",
-        result: hit ? readResult(c.get("session"), hit.source) : "miss",
-        writerKind: hit?.object.customMetadata?.[META_WRITER] ?? "",
-        bytes: hit?.object.size ?? 0,
+        result: readResult(session, matched.source),
+        writerKind: edgeMeta.writerKind,
+        bytes: edgeMeta.contentLength,
+        durationMs: 0,
+      });
+      return c.body(edgeResponseBody(matched.response), 200, clientHeadersFromEdge(matched.response));
+    };
+
+    if (edge && edge.index === 0) return serveEdge(edge);
+
+    const r2Layout = edge ? { write: layout.write, read: layout.read.slice(0, edge.index) } : layout;
+    const hit = await getWithFallback(c.env.CACHE, r2Layout, path, timer(c), waitUntil);
+    if (!hit) {
+      if (edge) return serveEdge(edge);
+      if (useEdge) {
+        recordCacheEvent(c, { protocol: "sccache", result: "miss", writerKind: "", bytes: 0, durationMs: 0 });
+      }
+      throw new HttpError(404, "not_found", "Not found");
+    }
+    discardEdgeResponse(c, edge?.response);
+    const writerKind = hit.object.customMetadata?.[META_WRITER] ?? "";
+    if (useEdge) {
+      recordCacheEvent(c, {
+        protocol: "sccache",
+        result: readResult(session, hit.source),
+        writerKind,
+        bytes: hit.object.size,
         durationMs: 0,
       });
     }
-    if (!hit) throw new HttpError(404, "not_found", "Not found");
-    return c.body(hit.object.body, 200, {
-      "content-type": "application/octet-stream",
-      "content-length": String(hit.object.size),
-    });
+    const headers = davHeaders(hit.object);
+    const body = useEdge
+      ? cacheAndTee(c, hit.prefix + path, hit.object.body, hit.object.size, headers, { writerKind }, undefined, origin)
+      : hit.object.body;
+    return c.body(body, 200, headers);
   });
 
   app.put(`${DAV_PREFIX}/*`, async (c) => {
@@ -82,8 +153,10 @@ export function davRoutes() {
     if (isDir) throw badRequest("Invalid path");
     const prefix = writablePrefix(await layoutOf(c));
     const kind = c.get("session").kind;
-    const object = await timer(c)("r2-put", () => putStreaming(c, prefix + path, { [META_WRITER]: kind }));
+    const r2Key = prefix + path;
+    const object = await timer(c)("r2-put", () => putStreaming(c, r2Key, { [META_WRITER]: kind }));
     if (path !== CHECK_OBJECT) {
+      invalidateEdgeCache(c, r2Key);
       recordCacheEvent(c, { protocol: "sccache", result: "write", writerKind: kind, bytes: object.size, durationMs: 0 });
     }
     return c.body(null, 201);

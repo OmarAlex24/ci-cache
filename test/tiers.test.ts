@@ -235,6 +235,20 @@ describe("getWithFallback", () => {
     for (const call of calls) call.resolve();
     expect(await result).toBeNull();
   });
+
+  it("registers losing fallback stream cleanup with waitUntil when provided", async () => {
+    const { bucket, calls, cancelled } = fakeBucket({ "ramas/1/abc/sccache/x": "r", "main/1/sccache/x": "m" });
+    const waited: Promise<unknown>[] = [];
+    const result = getWithFallback(bucket, layout, "x", untimed, (p) => void waited.push(p));
+    await tick();
+    calls[0]!.resolve();
+    const hit = await result;
+    expect(hit?.source).toBe("own");
+    expect(waited).toHaveLength(1);
+    calls[1]!.resolve();
+    await Promise.all(waited);
+    expect(cancelled).toEqual(["main/1/sccache/x"]);
+  });
 });
 
 describe("sequential headWithFallback (Turbo batch query)", () => {
