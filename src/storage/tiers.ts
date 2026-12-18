@@ -16,10 +16,30 @@ export type ReadSource = "own" | "main" | "base" | "shared";
  */
 export const SHARED_POOL_SENTINEL = "\0shared";
 
+const BRANCH_KEY_CACHE_MAX = 512;
+const branchKeyCache = new Map<string, string>();
+
+/** Bounded isolate-level LRU memoization around SHA-256 `branchKey()`. */
+export async function cachedBranchKey(branch: string): Promise<string> {
+  const cached = branchKeyCache.get(branch);
+  if (cached !== undefined) {
+    branchKeyCache.delete(branch);
+    branchKeyCache.set(branch, cached);
+    return cached;
+  }
+  const key = await branchKey(branch);
+  if (branchKeyCache.size >= BRANCH_KEY_CACHE_MAX) {
+    const oldest = branchKeyCache.keys().next().value;
+    if (oldest !== undefined) branchKeyCache.delete(oldest);
+  }
+  branchKeyCache.set(branch, key);
+  return key;
+}
+
 let cachedSharedPoolKey: string | undefined;
 
 export async function sharedPoolKey(): Promise<string> {
-  cachedSharedPoolKey ??= await branchKey(SHARED_POOL_SENTINEL);
+  cachedSharedPoolKey ??= await cachedBranchKey(SHARED_POOL_SENTINEL);
   return cachedSharedPoolKey;
 }
 
@@ -35,7 +55,7 @@ export function mainPrefix(repoId: number, protocol: Protocol): string {
 }
 
 export async function branchPrefix(repoId: number, branch: string, protocol: Protocol): Promise<string> {
-  return `ramas/${repoId}/${await branchKey(branch)}/${protocol}/`;
+  return `ramas/${repoId}/${await cachedBranchKey(branch)}/${protocol}/`;
 }
 
 export async function sharedPrefix(repoId: number, protocol: Protocol): Promise<string> {
@@ -131,7 +151,7 @@ export interface FingerprintLocation {
 }
 
 async function branchFingerprintKey(repoId: number, branch: string, kind: SessionKind): Promise<string> {
-  return `ramas/${repoId}/${await branchKey(branch)}/fingerprint/${kind}`;
+  return `ramas/${repoId}/${await cachedBranchKey(branch)}/fingerprint/${kind}`;
 }
 
 export async function sharedFingerprintKey(repoId: number, kind: SessionKind): Promise<string> {
@@ -211,29 +231,35 @@ export function readResult(session: SessionClaims, source: ReadSource | null): R
 async function firstInOrder<T>(
   layout: TierLayout,
   read: (prefix: string, source: ReadSource) => Promise<T | null>,
-  release: (value: T) => void,
+  release: (value: T) => Promise<unknown> | void,
   concurrent = true,
-): Promise<{ object: T; source: ReadSource } | null> {
-  if (!concurrent) {
+  waitUntil?: (promise: Promise<unknown>) => void,
+): Promise<{ object: T; source: ReadSource; prefix: string } | null> {
+  if (!concurrent || layout.read.length <= 1) {
     for (const { prefix, source } of layout.read) {
       const object = await read(prefix, source);
-      if (object) return { object, source };
+      if (object) return { object, source, prefix };
     }
     return null;
   }
-  const pending = layout.read.map(({ prefix, source }) => ({ source, result: read(prefix, source) }));
+  const pending = layout.read.map(({ prefix, source }) => ({ prefix, source, result: read(prefix, source) }));
   let index = 0;
   try {
     for (; index < pending.length; index++) {
-      const { source, result } = pending[index]!;
+      const { prefix, source, result } = pending[index]!;
       const object = await result;
-      if (object) return { object, source };
+      if (object) return { object, source, prefix };
     }
     return null;
   } finally {
     // The ones no longer needed: release the body and don't leave their errors unhandled.
     for (const rest of pending.slice(index + 1)) {
-      rest.result.then((value) => value && release(value), () => undefined);
+      const cleanup = rest.result.then(
+        (value) => (value ? release(value) : undefined),
+        () => undefined,
+      );
+      if (waitUntil) waitUntil(cleanup);
+      else void cleanup;
     }
   }
 }
@@ -247,11 +273,14 @@ export function getWithFallback(
   layout: TierLayout,
   name: string,
   time: Timer = untimed,
-): Promise<{ object: R2ObjectBody; source: ReadSource } | null> {
+  waitUntil?: (promise: Promise<unknown>) => void,
+): Promise<{ object: R2ObjectBody; source: ReadSource; prefix: string } | null> {
   return firstInOrder(
     layout,
     (prefix, source) => time(`r2-${source}`, () => bucket.get(prefix + name)),
-    (object) => void object.body.cancel().catch(() => undefined),
+    (object) => object.body.cancel().catch(() => undefined),
+    true,
+    waitUntil,
   );
 }
 
@@ -266,11 +295,13 @@ export function headWithFallback(
   name: string,
   time: Timer = untimed,
   concurrent = true,
-): Promise<{ object: R2Object; source: ReadSource } | null> {
+  waitUntil?: (promise: Promise<unknown>) => void,
+): Promise<{ object: R2Object; source: ReadSource; prefix: string } | null> {
   return firstInOrder(
     layout,
     (prefix, source) => time(`r2-${source}`, () => bucket.head(prefix + name)),
     () => undefined,
     concurrent,
+    waitUntil,
   );
 }

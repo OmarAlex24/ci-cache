@@ -4,9 +4,20 @@ import { badRequest, HttpError } from "../errors.ts";
 import { readSmallJson } from "../http.ts";
 import { recordCacheEvent } from "../metrics/record.ts";
 import { requireSession } from "../session/middleware.ts";
+import {
+  cacheAndTee,
+  clientHeadersFromEdge,
+  discardEdgeResponse,
+  edgeResponseBody,
+  invalidateEdgeCache,
+  matchEdgeLayout,
+  readEdgeMeta,
+  requestOrigin,
+  waitUntilOf,
+} from "../storage/edge-cache.ts";
 import { getWithFallback, headWithFallback, readResult, tierLayout, type TierLayout } from "../storage/tiers.ts";
 import { putStreaming, writablePrefix } from "../storage/upload.ts";
-import { timer, untimed } from "../timing.ts";
+import { timer } from "../timing.ts";
 import type { AppEnv } from "../types.ts";
 import type {
   ArtifactInfo,
@@ -22,6 +33,8 @@ const DECIMAL = /^[0-9]{1,15}$/u;
 // oxlint-disable-next-line no-control-regex -- excluding control characters is exactly the intent
 const TEAM = /^[^\x00-\x1f\x7f]{0,256}$/u;
 const MAX_QUERY_HASHES = 1000;
+const QUERY_CONCURRENCY = 6;
+const MAX_QUERY_R2_OPS = 900;
 const MAX_JSON_BYTES = 1024 * 1024;
 
 const META_DURATION = "x-artifact-duration";
@@ -46,10 +59,38 @@ function artifactHeaders(object: R2Object): Record<string, string> {
     "content-type": "application/octet-stream",
     "content-length": String(object.size),
   };
+  if (object.httpEtag) headers.etag = object.httpEtag;
   const meta = object.customMetadata ?? {};
   if (meta[META_DURATION] !== undefined) headers[META_DURATION] = meta[META_DURATION];
   if (meta[META_TAG] !== undefined) headers[META_TAG] = meta[META_TAG];
   return headers;
+}
+
+function artifactInfoFromEdge(response: Response): ArtifactInfo {
+  const size = Number(response.headers.get("content-length") ?? 0);
+  const duration = Number(response.headers.get(META_DURATION) ?? 0);
+  const info: ArtifactInfo = {
+    size: Number.isFinite(size) ? size : 0,
+    taskDurationMs: Number.isFinite(duration) ? duration : 0,
+  };
+  const tag = response.headers.get(META_TAG);
+  if (tag !== null) info.tag = tag;
+  return info;
+}
+
+async function mapLimit<T, R>(items: readonly T[], limit: number, worker: (item: T) => Promise<R>): Promise<R[]> {
+  const results = Array.from<R>({ length: items.length });
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, async () => {
+      for (;;) {
+        const index = next++;
+        if (index >= items.length) return;
+        results[index] = await worker(items[index]!);
+      }
+    }),
+  );
+  return results;
 }
 
 const notFound = () => new HttpError(404, "not_found", "Artifact not found");
@@ -82,18 +123,50 @@ export function turboRoutes() {
     }
     const layout = await layoutOf(c);
     const unique = [...new Set(hashes as string[])];
-    const found = await Promise.all(
-      unique.map(async (hash): Promise<[string, ArtifactInfo | null]> => {
-        if (!HASH.test(hash)) return [hash, null];
-        // Sequential: the batch already runs in parallel, and this avoids doubling R2 operations.
-        const hit = await headWithFallback(c.env.CACHE, layout, hash.toLowerCase(), untimed, false);
-        if (!hit) return [hash, null];
-        const meta = hit.object.customMetadata ?? {};
-        const info: ArtifactInfo = { size: hit.object.size, taskDurationMs: Number(meta[META_DURATION] ?? 0) };
+    const origin = requestOrigin(c);
+    let r2Ops = 0;
+
+    const found = await mapLimit(unique, QUERY_CONCURRENCY, async (hash): Promise<[string, ArtifactInfo | null]> => {
+      if (!HASH.test(hash)) return [hash, null];
+      const lower = hash.toLowerCase();
+      // Edge cache first (0 R2 ops). Only a hit at index 0 can skip R2 outright;
+      // lower-priority edge hits still verify higher-priority prefixes against R2.
+      const edge = await matchEdgeLayout(c, layout, lower, origin);
+      if (edge && edge.index === 0) {
+        const info = artifactInfoFromEdge(edge.response);
+        discardEdgeResponse(c, edge.response);
+        return [hash, info];
+      }
+      const r2Prefixes = edge ? layout.read.slice(0, edge.index) : layout.read;
+      let hitFromR2: R2Object | null = null;
+      let budgetExhausted = false;
+      for (const { prefix } of r2Prefixes) {
+        if (r2Ops >= MAX_QUERY_R2_OPS) {
+          budgetExhausted = true;
+          break;
+        }
+        r2Ops += 1;
+        const object = await c.env.CACHE.head(prefix + lower);
+        if (object) {
+          hitFromR2 = object;
+          break;
+        }
+      }
+      if (hitFromR2) {
+        discardEdgeResponse(c, edge?.response);
+        const meta = hitFromR2.customMetadata ?? {};
+        const info: ArtifactInfo = { size: hitFromR2.size, taskDurationMs: Number(meta[META_DURATION] ?? 0) };
         if (meta[META_TAG] !== undefined) info.tag = meta[META_TAG];
         return [hash, info];
-      }),
-    );
+      }
+      if (edge && !budgetExhausted) {
+        const info = artifactInfoFromEdge(edge.response);
+        discardEdgeResponse(c, edge.response);
+        return [hash, info];
+      }
+      discardEdgeResponse(c, edge?.response);
+      return [hash, null];
+    });
     return c.json<ArtifactQueryResponse>(Object.fromEntries(found));
   });
 
@@ -101,26 +174,66 @@ export function turboRoutes() {
   app.get("/v8/artifacts/:hash", async (c) => {
     const hash = readHash(c);
     const layout = await layoutOf(c);
+    const origin = requestOrigin(c);
+    const waitUntil = waitUntilOf(c);
+    const edge = await matchEdgeLayout(c, layout, hash, origin);
+
     if (c.req.method === "HEAD") {
-      const hit = await headWithFallback(c.env.CACHE, layout, hash, timer(c));
-      if (!hit) return c.body(null, 404);
-      return c.body(null, 200, artifactHeaders(hit.object));
+      if (edge && edge.index === 0) {
+        const headers = clientHeadersFromEdge(edge.response);
+        discardEdgeResponse(c, edge.response);
+        return c.body(null, 200, headers);
+      }
+      const r2Layout = edge ? { write: layout.write, read: layout.read.slice(0, edge.index) } : layout;
+      const hit = await headWithFallback(c.env.CACHE, r2Layout, hash, timer(c), true, waitUntil);
+      if (hit) {
+        discardEdgeResponse(c, edge?.response);
+        return c.body(null, 200, artifactHeaders(hit.object));
+      }
+      if (edge) {
+        const headers = clientHeadersFromEdge(edge.response);
+        discardEdgeResponse(c, edge.response);
+        return c.body(null, 200, headers);
+      }
+      return c.body(null, 404);
     }
+
     const session = c.get("session");
-    const hit = await getWithFallback(c.env.CACHE, layout, hash, timer(c));
+    const serveEdge = (matched: NonNullable<typeof edge>) => {
+      const edgeMeta = readEdgeMeta(matched.response);
+      const durationMs = Number(matched.response.headers.get(META_DURATION) ?? 0);
+      recordCacheEvent(c, {
+        protocol: "turbo",
+        result: readResult(session, matched.source),
+        writerKind: edgeMeta.writerKind,
+        bytes: edgeMeta.contentLength,
+        durationMs: Number.isFinite(durationMs) ? durationMs : 0,
+      });
+      return c.body(edgeResponseBody(matched.response), 200, clientHeadersFromEdge(matched.response));
+    };
+
+    if (edge && edge.index === 0) return serveEdge(edge);
+
+    const r2Layout = edge ? { write: layout.write, read: layout.read.slice(0, edge.index) } : layout;
+    const hit = await getWithFallback(c.env.CACHE, r2Layout, hash, timer(c), waitUntil);
     if (!hit) {
+      if (edge) return serveEdge(edge);
       recordCacheEvent(c, { protocol: "turbo", result: "miss", writerKind: "", bytes: 0, durationMs: 0 });
       throw notFound();
     }
+    discardEdgeResponse(c, edge?.response);
     const meta = hit.object.customMetadata ?? {};
+    const writerKind = meta[META_WRITER] ?? "";
     recordCacheEvent(c, {
       protocol: "turbo",
       result: readResult(session, hit.source),
-      writerKind: meta[META_WRITER] ?? "",
+      writerKind,
       bytes: hit.object.size,
       durationMs: Number(meta[META_DURATION] ?? 0),
     });
-    return c.body(hit.object.body, 200, artifactHeaders(hit.object));
+    const headers = artifactHeaders(hit.object);
+    const body = cacheAndTee(c, hit.prefix + hash, hit.object.body, hit.object.size, headers, { writerKind }, undefined, origin);
+    return c.body(body, 200, headers);
   });
 
   app.put("/v8/artifacts/:hash", async (c) => {
@@ -140,7 +253,9 @@ export function turboRoutes() {
       metadata[META_TAG] = tag;
     }
 
-    const object = await timer(c)("r2-put", () => putStreaming(c, prefix + hash, metadata));
+    const r2Key = prefix + hash;
+    const object = await timer(c)("r2-put", () => putStreaming(c, r2Key, metadata));
+    invalidateEdgeCache(c, r2Key);
     recordCacheEvent(c, {
       protocol: "turbo",
       result: "write",

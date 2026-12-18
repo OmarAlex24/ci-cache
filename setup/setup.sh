@@ -15,6 +15,18 @@ fail() {
   exit 1
 }
 
+now_ms() {
+  local ts
+  ts=$(date +%s%3N 2>/dev/null || true)
+  if [[ $ts =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "$ts"
+  else
+    printf '%s000\n' "$(date +%s)"
+  fi
+}
+
+setup_start_ms=$(now_ms)
+
 # Reads a text field from a flat JSON object (jq if available; otherwise python3).
 json_field() {
   local field=$1 file=$2
@@ -46,8 +58,11 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 # 1. GitHub OIDC token with the Worker's audience.
-curl -fsS --retry 3 -G \
-  -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+# Bearer tokens go via stdin (-H @-) so they never appear in process argv.
+session_start_ms=$(now_ms)
+printf 'Authorization: bearer %s\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" | curl -fsS --retry 3 \
+  --connect-timeout 5 --max-time 15 -G \
+  -H @- \
   --data-urlencode "audience=$audience" \
   "$ACTIONS_ID_TOKEN_REQUEST_URL" -o "$tmp/oidc.json" || fail "could not request the OIDC token from GitHub"
 oidc=$(json_field value "$tmp/oidc.json")
@@ -55,11 +70,14 @@ oidc=$(json_field value "$tmp/oidc.json")
 echo "::add-mask::$oidc"
 
 # 2. Session on the Worker. The Worker decides the tier from the OIDC token.
-status=$(curl -sS --retry 3 -X POST -H "Authorization: Bearer $oidc" \
+status=$(printf 'Authorization: Bearer %s\n' "$oidc" | curl -sS --retry 3 \
+  --connect-timeout 5 --max-time 15 -X POST \
+  -H @- \
   -o "$tmp/session.json" -w '%{http_code}' "$url/v1/session") || fail "could not reach $url"
 if [[ $status != 200 ]]; then
   fail "POST /v1/session answered $status: $(json_field message "$tmp/session.json" 2>/dev/null || true)"
 fi
+session_ms=$(( $(now_ms) - session_start_ms ))
 token=$(json_field token "$tmp/session.json")
 [[ -n $token ]] || fail "session response without a token"
 echo "::add-mask::$token"
@@ -77,22 +95,38 @@ repo_name=${GITHUB_REPOSITORY#*/}
   # turbo requires a team; the Worker ignores it (the prefix comes from the token).
   echo "TURBO_TEAM=$repo_name"
   # On a 403 turbo turns off the remote cache for the whole run: main-ro uses it read-only.
-  if [[ $tier == main-ro ]]; then echo "TURBO_CACHE=local:rw,remote:r"; fi
+  if [[ $tier == main-ro && -z ${TURBO_CACHE:-} ]]; then echo "TURBO_CACHE=local:rw,remote:r"; fi
+  # Bound Turbo remote cache stalls unless the workflow configured its own timeouts.
+  if [[ -z ${TURBO_REMOTE_CACHE_TIMEOUT:-} ]]; then echo "TURBO_REMOTE_CACHE_TIMEOUT=15"; fi
+  if [[ -z ${TURBO_REMOTE_CACHE_UPLOAD_TIMEOUT:-} ]]; then echo "TURBO_REMOTE_CACHE_UPLOAD_TIMEOUT=30"; fi
   # Run summaries (.turbo/runs/*.json) for the report action, without changing the user's
   # command (the same as --summarize). Not if the job already sets it.
   if [[ ${INPUT_TURBO_SUMMARY:-true} == true && -z ${TURBO_RUN_SUMMARY:-} ]]; then echo "TURBO_RUN_SUMMARY=true"; fi
 } >>"$GITHUB_ENV"
 echo "ci-cache: session $tier (branch $branch) until $expires"
 
-# Is there Rust? (`sccache: auto` and `mount-workdir: auto`)
+# Lazy auto-detection: only walk the workspace when an input actually asks for `auto`,
+# pruning heavy directories instead of descending into them.
 # -print -quit instead of `| grep -q`: with pipefail, find's SIGPIPE would give a false negative.
+want_mount=${INPUT_MOUNT_WORKDIR:-auto}
+want_sccache=${INPUT_SCCACHE:-auto}
+want_gocache=${INPUT_GOCACHE:-false}
+
 has_rust=false
-if [[ -n $(find "$GITHUB_WORKSPACE" -maxdepth 3 -name Cargo.toml -not -path '*/node_modules/*' -not -path '*/target/*' -print -quit) ]]; then
-  has_rust=true
+if [[ $want_mount == auto || $want_sccache == auto ]]; then
+  if [[ -n $(find "$GITHUB_WORKSPACE" -maxdepth 3 \
+    -path '*/node_modules' -prune -o -path '*/target' -prune -o -path '*/.git' -prune -o \
+    -name Cargo.toml -print -quit) ]]; then
+    has_rust=true
+  fi
 fi
 has_go=false
-if [[ -n $(find "$GITHUB_WORKSPACE" -maxdepth 3 -name go.mod -not -path '*/node_modules/*' -not -path '*/target/*' -not -path '*/.git/*' -print -quit) ]]; then
-  has_go=true
+if [[ $want_gocache == auto ]]; then
+  if [[ -n $(find "$GITHUB_WORKSPACE" -maxdepth 3 \
+    -path '*/node_modules' -prune -o -path '*/target' -prune -o -path '*/.git' -prune -o \
+    -name go.mod -print -quit) ]]; then
+    has_go=true
+  fi
 fi
 
 # 3. Working directory: the path the sandboxes build in (workdir-path; by default
@@ -113,8 +147,15 @@ mount_workdir() { # <strict: true|false>
     echo "ci-cache: mount-workdir auto: $*; building in $GITHUB_WORKSPACE"
   }
   if mountpoint -q "$target" 2>/dev/null; then
-    echo "ci-cache: $target is already mounted"
-    workdir=$target
+    local target_id ws_id
+    target_id=$(stat -c '%d:%i' "$target" 2>/dev/null || true)
+    ws_id=$(stat -c '%d:%i' "$GITHUB_WORKSPACE" 2>/dev/null || true)
+    if [[ -n $target_id && $target_id == "$ws_id" ]]; then
+      echo "ci-cache: $target is already mounted"
+      workdir=$target
+      return 0
+    fi
+    echo "::warning title=ci-cache::$target is already mounted to a different directory; building in $GITHUB_WORKSPACE"
     return 0
   fi
   local sudo=(sudo)
@@ -125,7 +166,7 @@ mount_workdir() { # <strict: true|false>
   echo "ci-cache: checkout mounted at $target"
   workdir=$target
 }
-case ${INPUT_MOUNT_WORKDIR:-auto} in
+case $want_mount in
   true) mount_workdir true ;;
   auto)
     if ! $has_rust; then
@@ -143,7 +184,6 @@ case ${INPUT_MOUNT_WORKDIR:-auto} in
 esac
 
 # 4. sccache if there is Rust.
-want_sccache=${INPUT_SCCACHE:-auto}
 if [[ $want_sccache == auto ]]; then want_sccache=$has_rust; fi
 if [[ $want_sccache == true ]]; then
   version=${INPUT_SCCACHE_VERSION:-$DEFAULT_SCCACHE_VERSION}
@@ -165,7 +205,7 @@ if [[ $want_sccache == true ]]; then
     echo "ci-cache: sccache $version already installed in $dest"
   else
     name=sccache-v$version-$arch-unknown-linux-musl
-    curl -fsSL --retry 3 -o "$tmp/$name.tar.gz" \
+    curl -fsSL --retry 3 --connect-timeout 5 --max-time 60 -o "$tmp/$name.tar.gz" \
       "https://github.com/mozilla/sccache/releases/download/v$version/$name.tar.gz" || fail "could not download sccache $version"
     echo "$sha  $tmp/$name.tar.gz" | sha256sum -c --quiet - || fail "the sccache SHA-256 does not match"
     tar -xzf "$tmp/$name.tar.gz" -C "$tmp"
@@ -176,14 +216,24 @@ if [[ $want_sccache == true ]]; then
   # If the remote cache fails the check the sccache server runs at startup, the server
   # doesn't start and every rustc exits with an error: the run would turn red instead of
   # just slower. So it is started here and, if that fails, it is not enabled.
-  if SCCACHE_WEBDAV_ENDPOINT="$url/dav" SCCACHE_WEBDAV_TOKEN="$token" SCCACHE_WEBDAV_DISABLE_CREATE_DIR=true \
-    "$dest/sccache" --start-server >/dev/null 2>&1; then
+  sccache_env=(
+    "SCCACHE_WEBDAV_ENDPOINT=$url/dav"
+    "SCCACHE_WEBDAV_TOKEN=$token"
+    "SCCACHE_WEBDAV_DISABLE_CREATE_DIR=true"
+    "SCCACHE_IDLE_TIMEOUT=${SCCACHE_IDLE_TIMEOUT:-0}"
+  )
+  if [[ $tier == main-ro ]]; then
+    sccache_env+=("SCCACHE_WEBDAV_RW_MODE=READ_ONLY")
+  fi
+  if env "${sccache_env[@]}" "$dest/sccache" --start-server >/dev/null 2>&1; then
     {
       echo "RUSTC_WRAPPER=sccache"
       echo "SCCACHE_WEBDAV_ENDPOINT=$url/dav"
       echo "SCCACHE_WEBDAV_TOKEN=$token"
       # R2 has no directories: without this sccache sends a PROPFIND before every PUT.
       echo "SCCACHE_WEBDAV_DISABLE_CREATE_DIR=true"
+      if [[ -z ${SCCACHE_IDLE_TIMEOUT:-} ]]; then echo "SCCACHE_IDLE_TIMEOUT=0"; fi
+      if [[ $tier == main-ro ]]; then echo "SCCACHE_WEBDAV_RW_MODE=READ_ONLY"; fi
       # sccache doesn't cache incremental compilation.
       echo "CARGO_INCREMENTAL=0"
     } >>"$GITHUB_ENV"
@@ -233,12 +283,12 @@ install_gocache_release() { # <version> <dest>
   asset=ci-cache-go_${version}_${goos}_${goarch}.tar.gz
   sha=${INPUT_GOCACHE_SHA256:-}
   if [[ -z $sha ]]; then
-    curl -fsSL --retry 3 -o "$tmp/gocache-SHA256SUMS" \
+    curl -fsSL --retry 3 --connect-timeout 5 --max-time 15 -o "$tmp/gocache-SHA256SUMS" \
       "https://github.com/OmarAlex24/ci-cache/releases/download/v$version/SHA256SUMS" || return 1
     sha=$(awk -v asset="$asset" '$2 == asset { print $1 }' "$tmp/gocache-SHA256SUMS" | head -n 1)
   fi
   [[ $sha =~ ^[0-9a-fA-F]{64}$ ]] || return 1
-  curl -fsSL --retry 3 -o "$tmp/$asset" \
+  curl -fsSL --retry 3 --connect-timeout 5 --max-time 60 -o "$tmp/$asset" \
     "https://github.com/OmarAlex24/ci-cache/releases/download/v$version/$asset" || return 1
   actual=$(sha256_of_file "$tmp/$asset")
   [[ ${actual,,} == "${sha,,}" ]] || return 1
@@ -257,7 +307,6 @@ install_gocache_build() { # <dest>
   (cd "$source_dir" && CGO_ENABLED=0 go build -trimpath -o "$dest/ci-cache-go" .)
 }
 
-want_gocache=${INPUT_GOCACHE:-false}
 case $want_gocache in
   auto) want_gocache=$has_go ;;
   true | false) ;;
@@ -316,7 +365,10 @@ fi
 } >>"$GITHUB_OUTPUT"
 
 # For the report action (report/): what this session was, and since when (the file's
-# mtime marks which turbo run summaries belong to this job). Internal, not a contract.
+# mtime and started_at_ms mark which turbo run summaries belong to this job). Internal, not a contract.
 if [[ -n ${RUNNER_TEMP:-} ]] && mkdir -p "$RUNNER_TEMP/ci-cache" 2>/dev/null; then
-  printf 'tier=%s\nbranch=%s\nworkdir=%s\n' "$tier" "$branch" "$workdir" >"$RUNNER_TEMP/ci-cache/session"
+  printf 'tier=%s\nbranch=%s\nworkdir=%s\nstarted_at_ms=%s\n' "$tier" "$branch" "$workdir" "$setup_start_ms" >"$RUNNER_TEMP/ci-cache/session"
 fi
+
+total_ms=$(( $(now_ms) - setup_start_ms ))
+echo "ci-cache: setup complete in ${total_ms}ms (session ${session_ms}ms)"

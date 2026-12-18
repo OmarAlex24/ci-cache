@@ -11,7 +11,7 @@
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
     "lint": "oxlint --deny-warnings src test scripts cache",
-    "test": "vitest run && node --test test/archive-format.test.mjs test/fingerprint-parity.test.mjs && bash test/prune.test.sh",
+    "test": "vitest run && node --test test/archive-format.test.mjs test/archive-perf.test.mjs test/fingerprint-parity.test.mjs && bash test/prune.test.sh",
     "check": "pnpm typecheck && pnpm lint && pnpm test",
     "cf-typegen": "wrangler types --include-env=false",
     "e2e:turbo": "node scripts/e2e/turbo.mjs",

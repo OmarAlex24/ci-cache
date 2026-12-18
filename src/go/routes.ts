@@ -3,6 +3,17 @@ import { Hono, type Context } from "hono";
 import { badRequest, HttpError } from "../errors.ts";
 import { recordCacheEvent } from "../metrics/record.ts";
 import { requireSession } from "../session/middleware.ts";
+import {
+  cacheAndTee,
+  clientHeadersFromEdge,
+  discardEdgeResponse,
+  edgeResponseBody,
+  invalidateEdgeCache,
+  matchEdgeLayout,
+  readEdgeMeta,
+  requestOrigin,
+  waitUntilOf,
+} from "../storage/edge-cache.ts";
 import { getWithFallback, headWithFallback, readResult, tierLayout, type TierLayout } from "../storage/tiers.ts";
 import { putStreaming, writablePrefix } from "../storage/upload.ts";
 import { timer } from "../timing.ts";
@@ -52,6 +63,7 @@ function objectHeaders(object: R2Object): Record<string, string> {
     "content-type": "application/octet-stream",
     "content-length": String(object.size),
   };
+  if (object.httpEtag) headers.etag = object.httpEtag;
   const meta = object.customMetadata ?? {};
   if (meta[META_OUTPUT_ID] !== undefined) headers["x-go-output-id"] = meta[META_OUTPUT_ID];
   if (meta[META_TIME_NS] !== undefined) headers["x-go-time-ns"] = meta[META_TIME_NS];
@@ -71,38 +83,85 @@ export function goRoutes() {
   app.get("/v1/go/:actionId", async (c) => {
     const actionId = readActionId(c);
     const layout = await layoutOf(c);
+    const acceptEncoding = c.req.header("x-go-accept-encoding");
+    const origin = requestOrigin(c);
+    const waitUntil = waitUntilOf(c);
+    const edge = await matchEdgeLayout(c, layout, actionId, origin);
+
     if (c.req.method === "HEAD") {
-      const head = await headWithFallback(c.env.CACHE, layout, actionId, timer(c));
-      if (!head) return c.body(null, 404);
-      const meta = head.object.customMetadata ?? {};
-      const encoding = meta[META_ENCODING];
-      if (encoding !== undefined && !acceptsEncoding(c.req.header("x-go-accept-encoding"), encoding)) {
-        return c.body(null, 404);
+      const serveEdgeHead = (matched: NonNullable<typeof edge>) => {
+        const encoding = matched.response.headers.get("x-go-encoding") ?? undefined;
+        const headers = clientHeadersFromEdge(matched.response);
+        discardEdgeResponse(c, matched.response);
+        if (encoding !== undefined && !acceptsEncoding(acceptEncoding, encoding)) {
+          return c.body(null, 404);
+        }
+        return c.body(null, 200, headers);
+      };
+      if (edge && edge.index === 0) return serveEdgeHead(edge);
+      const r2Layout = edge ? { write: layout.write, read: layout.read.slice(0, edge.index) } : layout;
+      const head = await headWithFallback(c.env.CACHE, r2Layout, actionId, timer(c), true, waitUntil);
+      if (head) {
+        discardEdgeResponse(c, edge?.response);
+        const meta = head.object.customMetadata ?? {};
+        const encoding = meta[META_ENCODING];
+        if (encoding !== undefined && !acceptsEncoding(acceptEncoding, encoding)) {
+          return c.body(null, 404);
+        }
+        return c.body(null, 200, objectHeaders(head.object));
       }
-      return c.body(null, 200, objectHeaders(head.object));
+      if (edge) return serveEdgeHead(edge);
+      return c.body(null, 404);
     }
 
     const session = c.get("session");
-    const hit = await getWithFallback(c.env.CACHE, layout, actionId, timer(c));
+    const serveEdgeGet = (matched: NonNullable<typeof edge>) => {
+      // Must re-check encoding negotiation so v1.2 clients never receive gzipped payloads.
+      const encoding = matched.response.headers.get("x-go-encoding") ?? undefined;
+      if (encoding !== undefined && !acceptsEncoding(acceptEncoding, encoding)) {
+        discardEdgeResponse(c, matched.response);
+        recordCacheEvent(c, { protocol: "go", result: "miss", writerKind: "", bytes: 0, durationMs: 0 });
+        throw notFound();
+      }
+      const edgeMeta = readEdgeMeta(matched.response);
+      recordCacheEvent(c, {
+        protocol: "go",
+        result: readResult(session, matched.source),
+        writerKind: edgeMeta.writerKind,
+        bytes: edgeMeta.contentLength,
+        durationMs: 0,
+      });
+      return c.body(edgeResponseBody(matched.response), 200, clientHeadersFromEdge(matched.response));
+    };
+
+    if (edge && edge.index === 0) return serveEdgeGet(edge);
+
+    const r2Layout = edge ? { write: layout.write, read: layout.read.slice(0, edge.index) } : layout;
+    const hit = await getWithFallback(c.env.CACHE, r2Layout, actionId, timer(c), waitUntil);
     if (!hit) {
+      if (edge) return serveEdgeGet(edge);
       recordCacheEvent(c, { protocol: "go", result: "miss", writerKind: "", bytes: 0, durationMs: 0 });
       throw notFound();
     }
+    discardEdgeResponse(c, edge?.response);
     const meta = hit.object.customMetadata ?? {};
     const encoding = meta[META_ENCODING];
-    if (encoding !== undefined && !acceptsEncoding(c.req.header("x-go-accept-encoding"), encoding)) {
+    if (encoding !== undefined && !acceptsEncoding(acceptEncoding, encoding)) {
       await hit.object.body?.cancel?.();
       recordCacheEvent(c, { protocol: "go", result: "miss", writerKind: "", bytes: 0, durationMs: 0 });
       throw notFound();
     }
+    const writerKind = meta[META_WRITER] ?? "";
     recordCacheEvent(c, {
       protocol: "go",
       result: readResult(session, hit.source),
-      writerKind: meta[META_WRITER] ?? "",
+      writerKind,
       bytes: hit.object.size,
       durationMs: 0,
     });
-    return c.body(hit.object.body, 200, objectHeaders(hit.object));
+    const headers = objectHeaders(hit.object);
+    const body = cacheAndTee(c, hit.prefix + actionId, hit.object.body, hit.object.size, headers, { writerKind }, undefined, origin);
+    return c.body(body, 200, headers);
   });
 
   app.put("/v1/go/:actionId", async (c) => {
@@ -113,14 +172,16 @@ export function goRoutes() {
     const session = c.get("session");
     const prefix = writablePrefix(await layoutOf(c));
     const kind = session.kind;
+    const r2Key = prefix + actionId;
     const object = await timer(c)("r2-put", () =>
-      putStreaming(c, prefix + actionId, {
+      putStreaming(c, r2Key, {
         [META_WRITER]: kind,
         [META_OUTPUT_ID]: outputId,
         [META_TIME_NS]: timeNs,
         ...(encoding === undefined ? {} : { [META_ENCODING]: encoding }),
       }),
     );
+    invalidateEdgeCache(c, r2Key);
     recordCacheEvent(c, { protocol: "go", result: "write", writerKind: kind, bytes: object.size, durationMs: 0 });
     return c.body(null, 201);
   });

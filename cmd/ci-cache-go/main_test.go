@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1206,4 +1207,113 @@ func TestZeroByteUploadPayloadDoesNotOpenFileDescriptor(t *testing.T) {
 	}
 	_ = reader.Close()
 	payload.cleanup()
+}
+
+func TestRemoteGet404DrainsBodyAndReusesConnection(t *testing.T) {
+	var newConns atomic.Int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"code":"not_found","message":"Object not found"}`))
+	}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	server.Start()
+	defer server.Close()
+
+	stats := &cacheStats{}
+	l1 := t.TempDir()
+	r := newRemoteClient(config{remoteURL: server.URL, token: "token", l1Dir: l1, maxRemote: defaultMaxRemoteBytes}, stats)
+	for i := range 25 {
+		if _, _, ok := r.get(l1, sha(fmt.Sprintf("missing-%d", i))); ok {
+			t.Fatalf("request %d unexpectedly hit", i)
+		}
+	}
+	if got := newConns.Load(); got != 1 {
+		t.Fatalf("404 misses opened %d TCP connections, want 1 (keep-alive reuse)", got)
+	}
+}
+
+func TestProtocolInputDecodeBody500PutsNoNesting(t *testing.T) {
+	var in strings.Builder
+	expected := make([][]byte, 500)
+	for i := range expected {
+		var body []byte
+		switch {
+		case i%17 == 0:
+			body = nil
+		case i%11 == 0:
+			// Contains bytes that encode with '/' in base64 so we can also exercise escaped '\/'.
+			body = bytes.Repeat([]byte{0xff, 0xfe, 0xfd, byte(i)}, 128)
+		default:
+			body = bytes.Repeat([]byte(fmt.Sprintf("payload-%03d-", i)), (i%19)+1)
+		}
+		expected[i] = body
+		action := sha(fmt.Sprintf("action-%d", i))
+		output := sha256.Sum256(body)
+		req := cacheRequest{ID: int64(i + 1), Command: "put", ActionID: action, OutputID: output[:], BodySize: int64(len(body))}
+		data, err := json.Marshal(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		in.Write(data)
+		in.WriteString("\n\n")
+		if len(body) > 0 {
+			encoded := base64.StdEncoding.EncodeToString(body)
+			if i%11 == 0 {
+				encoded = strings.ReplaceAll(encoded, "/", `\/`)
+			}
+			in.WriteByte('"')
+			in.WriteString(encoded)
+			in.WriteString("\"\n")
+		}
+	}
+	in.WriteString(closeInput(501))
+
+	p := newProtocolInput(strings.NewReader(in.String()))
+	initialReader := p.reader
+	for i, want := range expected {
+		var req cacheRequest
+		if err := p.decode(&req); err != nil {
+			t.Fatalf("put %d decode header: %v", i, err)
+		}
+		if req.ID != int64(i+1) || req.Command != "put" || req.BodySize != int64(len(want)) {
+			t.Fatalf("put %d bad header: %+v", i, req)
+		}
+		if req.BodySize > 0 {
+			var got bytes.Buffer
+			n, err := p.decodeBody(&got)
+			if err != nil {
+				t.Fatalf("put %d decodeBody: %v", i, err)
+			}
+			if n != int64(len(want)) || !bytes.Equal(got.Bytes(), want) {
+				t.Fatalf("put %d body mismatch: got %d bytes, want %d", i, n, len(want))
+			}
+		}
+		if p.reader != initialReader {
+			t.Fatalf("put %d replaced p.reader (nested reader leak)", i)
+		}
+	}
+	var closeReq cacheRequest
+	if err := p.decode(&closeReq); err != nil {
+		t.Fatalf("decode close: %v", err)
+	}
+	if closeReq.ID != 501 || closeReq.Command != "close" {
+		t.Fatalf("unexpected close request: %+v", closeReq)
+	}
+}
+
+func TestPutClientConnectionPoolCoversBothLanes(t *testing.T) {
+	r := newRemoteClient(config{remoteURL: "http://127.0.0.1:1", token: "token", l1Dir: t.TempDir(), maxRemote: defaultMaxRemoteBytes}, &cacheStats{})
+	transport, ok := r.putClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("putClient transport = %T, want *http.Transport", r.putClient.Transport)
+	}
+	want := cap(r.putSem) + cap(r.smallPutSem)
+	if transport.MaxConnsPerHost < want {
+		t.Fatalf("putClient MaxConnsPerHost = %d, want >= %d (putSem + smallPutSem)", transport.MaxConnsPerHost, want)
+	}
 }

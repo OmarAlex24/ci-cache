@@ -7,6 +7,10 @@ export const ROOT_NAMES = Object.fromEntries(Object.entries(ROOT_IDS).map(([name
 
 const GLOB_CHARS = /[*?[\]{}]/u;
 
+function compareCodepoint(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 export function findWorkspace(cwd = process.cwd()) {
   let current = path.resolve(cwd);
   for (;;) {
@@ -153,7 +157,7 @@ export function resolveRoots(pathInput, options = {}) {
       log(`ci-cache archive: skipping unreadable directory ${absolute}`);
       return;
     }
-    children.sort((a, b) => a.name.localeCompare(b.name));
+    children.sort((a, b) => compareCodepoint(a.name, b.name));
     for (const child of children) walk(path.join(absolute, child.name), rootInfo);
   }
 
@@ -178,6 +182,6 @@ export function resolveRoots(pathInput, options = {}) {
   }
 
   const roots = [...byRoot.values()].sort((a, b) => a.id - b.id);
-  for (const root of roots) root.entries.sort((a, b) => a.localeCompare(b));
+  for (const root of roots) root.entries.sort(compareCodepoint);
   return { roots, includes, excludes, missing, workspace, home, toolcache, fileCount, uncompressedBytes };
 }

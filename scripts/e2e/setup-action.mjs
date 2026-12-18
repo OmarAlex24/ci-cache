@@ -104,21 +104,29 @@ try {
   const firstPlain = r.stdout.split("\n").findIndex((l) => l && !l.startsWith("::add-mask::"));
   check(firstPlain > r.stdout.split("\n").indexOf(`::add-mask::${SESSION_TOKEN}`), "masks before printing anything else");
   check(
-    read(r.dir, "env") === `TURBO_API=http://127.0.0.1:${port}\nTURBO_TOKEN=${SESSION_TOKEN}\nCI_CACHE_URL=http://127.0.0.1:${port}\nCI_CACHE_TOKEN=${SESSION_TOKEN}\nTURBO_TEAM=demo\nTURBO_RUN_SUMMARY=true\n`,
-    "exports TURBO_API (no trailing slash), TURBO_TOKEN, TURBO_TEAM=repo name and TURBO_RUN_SUMMARY",
+    read(r.dir, "env") === `TURBO_API=http://127.0.0.1:${port}\nTURBO_TOKEN=${SESSION_TOKEN}\nCI_CACHE_URL=http://127.0.0.1:${port}\nCI_CACHE_TOKEN=${SESSION_TOKEN}\nTURBO_TEAM=demo\nTURBO_REMOTE_CACHE_TIMEOUT=15\nTURBO_REMOTE_CACHE_UPLOAD_TIMEOUT=30\nTURBO_RUN_SUMMARY=true\n`,
+    "exports TURBO_API (no trailing slash), TURBO_TOKEN, TURBO_TEAM=repo name, Turbo timeouts and TURBO_RUN_SUMMARY",
   );
-  check(read(r.dir, "ci-cache/session") === `tier=main\nbranch=main\nworkdir=${join(r.dir, "workspace")}\n`, "leaves the session state for the report action");
+  const sessionState = read(r.dir, "ci-cache/session");
+  check(
+    new RegExp(`^tier=main\\nbranch=main\\nworkdir=${join(r.dir, "workspace").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\nstarted_at_ms=\\d+\\n$`).test(sessionState),
+    "leaves the session state (including started_at_ms) for the report action",
+  );
+  check(/ci-cache: setup complete in \d+ms \(session \d+ms\)/.test(r.out), "logs compact setup timings without credentials");
   check(read(r.dir, "output").includes("tier=main\nbranch=main\n") && read(r.dir, "output").includes(`workdir=${join(r.dir, "workspace")}`), "outputs tier, branch and workdir");
 
   r = await setupOnHost("no-summary", { INPUT_TURBO_SUMMARY: "false" });
   check(!read(r.dir, "env").includes("TURBO_RUN_SUMMARY"), "turbo-summary: false doesn't export TURBO_RUN_SUMMARY");
-  r = await setupOnHost("user-summary", {}, { TURBO_RUN_SUMMARY: "false" });
+  r = await setupOnHost("user-summary", {}, { TURBO_RUN_SUMMARY: "false", TURBO_REMOTE_CACHE_TIMEOUT: "45", TURBO_REMOTE_CACHE_UPLOAD_TIMEOUT: "90" });
   check(!read(r.dir, "env").includes("TURBO_RUN_SUMMARY"), "doesn't override a TURBO_RUN_SUMMARY the job already sets");
+  check(!read(r.dir, "env").includes("TURBO_REMOTE_CACHE_TIMEOUT") && !read(r.dir, "env").includes("TURBO_REMOTE_CACHE_UPLOAD_TIMEOUT"), "doesn't override Turbo remote cache timeouts the job already sets");
 
   console.log("2. main-ro (schedule)");
   session("main-ro", "main");
   r = await setupOnHost("main-ro");
   check(r.code === 0 && read(r.dir, "env").includes("TURBO_CACHE=local:rw,remote:r\n"), "main-ro exports TURBO_CACHE with a read-only remote");
+  r = await setupOnHost("main-ro-custom-turbo-cache", {}, { TURBO_CACHE: "local:rw" });
+  check(r.code === 0 && !read(r.dir, "env").includes("TURBO_CACHE="), "main-ro does not override a TURBO_CACHE already set by the workflow");
 
   console.log("3. errors");
   r = await setupOnHost("no-id-token", {}, { ACTIONS_ID_TOKEN_REQUEST_URL: undefined });
@@ -138,8 +146,8 @@ try {
 
   console.log("4. sccache=auto");
   session("rama", "feature/x");
-  r = await setupOnHost("auto-no-rust", { INPUT_SCCACHE: "auto" });
-  check(r.code === 0 && !read(r.dir, "env").includes("RUSTC_WRAPPER"), "without Cargo.toml it doesn't set up sccache");
+  r = await setupOnHost("auto-no-rust", { INPUT_SCCACHE: "auto" }, {}, { "node_modules/pkg/Cargo.toml": "[package]\n" });
+  check(r.code === 0 && !read(r.dir, "env").includes("RUSTC_WRAPPER"), "without Cargo.toml (pruning node_modules) it doesn't set up sccache");
 
   console.log("4a. gocache=auto builds the client and exports GOCACHEPROG");
   session("rama", "feature/go");
@@ -233,6 +241,9 @@ try {
       `PATH=/nosudo:$PATH GITHUB_REPOSITORY=acme/strict INPUT_MOUNT_WORKDIR=true INPUT_SCCACHE=false bash /setup/setup.sh && echo "STRICT DID NOT FAIL" || echo "== strict failed as expected"`,
       // workdir-path: another provider's clone path.
       `: > /gh/output; GITHUB_REPOSITORY=acme/custom INPUT_MOUNT_WORKDIR=auto INPUT_WORKDIR_PATH=/workspace/custom/ INPUT_SCCACHE=false bash /setup/setup.sh; echo "== custom"; cat /gh/output; cat /workspace/custom/marker.txt; echo "== end custom"`,
+      // Existing bind-mount verification: same workspace is reused; different source warns and falls back.
+      `: > /gh/output; GITHUB_REPOSITORY=acme/demo INPUT_MOUNT_WORKDIR=auto INPUT_SCCACHE=false bash /setup/setup.sh; echo "== reused"; cat /gh/output; echo "== end reused"`,
+      `mkdir -p /tmp/other-ws /home/user/stale && mount --bind /tmp/other-ws /home/user/stale && : > /gh/output; GITHUB_REPOSITORY=acme/stale INPUT_MOUNT_WORKDIR=auto INPUT_SCCACHE=false bash /setup/setup.sh; echo "== stale"; cat /gh/output; echo "== end stale"`,
       'echo "== bad sha"; : > /gh/env; rm -rf /opt/hostedtoolcache; INPUT_SCCACHE_SHA256=$(printf "0%.0s" $(seq 64)) bash /setup/setup.sh && echo "DID NOT FAIL" || echo "failed as expected"',
     ].join("\n");
     const res = await run("docker", [
@@ -247,6 +258,7 @@ try {
     check(out.includes("RUSTC_WRAPPER=sccache") && out.includes(`SCCACHE_WEBDAV_ENDPOINT=http://${dockerHost}:${port}/dav`), "with Cargo.toml it exports RUSTC_WRAPPER and SCCACHE_WEBDAV_ENDPOINT");
     check(out.includes(`SCCACHE_WEBDAV_TOKEN=${SESSION_TOKEN}`) && out.includes("CARGO_INCREMENTAL=0"), "exports SCCACHE_WEBDAV_TOKEN and CARGO_INCREMENTAL=0");
     check(out.includes("SCCACHE_WEBDAV_DISABLE_CREATE_DIR=true"), "exports SCCACHE_WEBDAV_DISABLE_CREATE_DIR=true");
+    check(out.includes("SCCACHE_IDLE_TIMEOUT=0"), "exports SCCACHE_IDLE_TIMEOUT=0");
     check(/== path\n\/opt\/hostedtoolcache\/sccache\/0\.19\.0\/(aarch64|x86_64)\n/.test(out), "adds sccache to GITHUB_PATH from the tool cache");
     check(out.includes("== version\nsccache 0.19.0"), "the installed binary is sccache 0.19.0");
     check(out.includes("workdir=/home/user/demo") && out.includes("== mounted\nhello"), "mounts the checkout at /home/user/<repo> and exposes it as workdir");
@@ -259,6 +271,8 @@ try {
     check(out.includes("mount-workdir auto: no passwordless sudo") && section("nosudo").startsWith(" rc=0") && section("nosudo").includes("workdir=/gh/workspace"), "auto without passwordless sudo skips the mount, exit 0");
     check(out.includes("== strict failed as expected") && !out.includes("STRICT DID NOT FAIL"), "mount-workdir=true still fails loudly when it can't mount");
     check(section("custom").includes("workdir=/workspace/custom\n") && section("custom").includes("hello"), "workdir-path mounts the checkout at another provider's path (trailing / dropped)");
+    check(section("reused").includes("workdir=/home/user/demo\n") && out.includes("ci-cache: /home/user/demo is already mounted"), "reuses an existing bind mount pointing to the same GITHUB_WORKSPACE");
+    check(out.includes("/home/user/stale is already mounted to a different directory") && section("stale").includes("workdir=/gh/workspace\n"), "warns and falls back to GITHUB_WORKSPACE if an existing mountpoint points elsewhere");
   }
   check(seen.includes("GET /oidc") && seen.includes("POST /v1/session"), "the script talked to the expected endpoints");
   console.log("e2e setup/action: OK");
