@@ -139,4 +139,27 @@ describe("WebDAV for sccache", () => {
     expect(timings(miss)).toEqual(expect.arrayContaining(["session", "r2-own", "r2-main", "total"]));
     expect(own.headers.get("server-timing")).toMatch(/r2-own;dur=[0-9.]+/u);
   });
+
+  it("stacked PR reads [own, main, base] and shared pool lets main/ win over shared", async () => {
+    const parent = "feature/dav-parent";
+    const child = "feature/dav-child";
+    const baseOnly = freshPath();
+    const shadowed = freshPath();
+    await put(sandbox(parent), baseOnly, "from-base");
+    await put(sandbox(parent), shadowed, "from-base");
+    await put(main, shadowed, "from-main");
+
+    const stacked: Who = { tier: "rama", branch: child, baseBranch: parent, kind: "ci" };
+    expect(await (await dav(stacked, "GET", `/dav/${baseOnly}`)).text()).toBe("from-base");
+    expect(await (await dav(stacked, "GET", `/dav/${shadowed}`)).text()).toBe("from-main");
+
+    const sharedPath = freshPath();
+    const sharedWriter: Who = { tier: "rama", branch: "feat/a", kind: "sandbox", pool: "shared" };
+    const sharedReader: Who = { tier: "rama", branch: "feat/b", kind: "ci", pool: "shared" };
+    expect((await put(sharedWriter, sharedPath, "from-shared")).status).toBe(201);
+    expect(await (await dav(sharedReader, "GET", `/dav/${sharedPath}`)).text()).toBe("from-shared");
+    expect((await dav(main, "GET", `/dav/${sharedPath}`)).status).toBe(404);
+    await put(main, sharedPath, "from-main");
+    expect(await (await dav(sharedReader, "GET", `/dav/${sharedPath}`)).text()).toBe("from-main");
+  });
 });

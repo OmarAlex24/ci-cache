@@ -8,6 +8,8 @@ export const TIERS = ["main", "main-ro", "rama"] as const;
 export type Tier = (typeof TIERS)[number];
 export const SESSION_KINDS = ["ci", "sandbox"] as const;
 export type SessionKind = (typeof SESSION_KINDS)[number];
+export const SESSION_POOLS = ["shared"] as const;
+export type SessionPool = (typeof SESSION_POOLS)[number];
 
 export interface SessionClaims {
   v: 1;
@@ -21,6 +23,12 @@ export interface SessionClaims {
   kind: SessionKind;
   /** Expiry, Unix seconds. */
   exp: number;
+  /** Optional stacked-PR base branch (non-main, differs from `branch`). */
+  baseBranch?: string;
+  /** Optional non-main pool mode (`"shared"` for opted-in repos; omitted for per-branch). */
+  pool?: SessionPool;
+  /** Optional: true on shared-pool CI sessions when the repo has isolated/branch-bound sandbox keys. */
+  hasBoundKeys?: boolean;
 }
 
 const MAX_TOKEN_LENGTH = 4096;
@@ -84,6 +92,9 @@ function isSessionClaims(value: unknown): value is SessionClaims {
     c.branch !== "" &&
     typeof c.exp === "number" &&
     TIERS.includes(c.tier as Tier) &&
-    SESSION_KINDS.includes(c.kind as SessionKind)
+    SESSION_KINDS.includes(c.kind as SessionKind) &&
+    (c.baseBranch === undefined || (typeof c.baseBranch === "string" && c.baseBranch !== "")) &&
+    (c.pool === undefined || SESSION_POOLS.includes(c.pool as SessionPool)) &&
+    (c.hasBoundKeys === undefined || typeof c.hasBoundKeys === "boolean")
   );
 }

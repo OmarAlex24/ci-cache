@@ -201,4 +201,27 @@ describe("Go cache endpoint", () => {
     const token = await sessionToken(mainRo);
     expect((await limitedApp.request(`/v1/go/${id}`, { headers: headers(`Bearer ${token}`) }, env)).status).not.toBe(429);
   });
+
+  it("stacked PR reads [own, main, base] and shared pool lets main/ win over shared", async () => {
+    const parent = "feature/go-parent";
+    const child = "feature/go-child";
+    const baseOnly = freshId();
+    const shadowed = freshId();
+    await put(sandbox(parent), baseOnly, "from-base");
+    await put(sandbox(parent), shadowed, "from-base");
+    await put(main, shadowed, "from-main");
+
+    const stacked: Who = { tier: "rama", branch: child, baseBranch: parent, kind: "ci" };
+    expect(await (await call(stacked, "GET", baseOnly)).text()).toBe("from-base");
+    expect(await (await call(stacked, "GET", shadowed)).text()).toBe("from-main");
+
+    const sharedId = freshId();
+    const sharedWriter: Who = { tier: "rama", branch: "feat/go-a", kind: "sandbox", pool: "shared" };
+    const sharedReader: Who = { tier: "rama", branch: "feat/go-b", kind: "ci", pool: "shared" };
+    expect((await put(sharedWriter, sharedId, "from-shared")).status).toBe(201);
+    expect(await (await call(sharedReader, "GET", sharedId)).text()).toBe("from-shared");
+    expect((await call(main, "GET", sharedId)).status).toBe(404);
+    await put(main, sharedId, "from-main");
+    expect(await (await call(sharedReader, "GET", sharedId)).text()).toBe("from-main");
+  });
 });

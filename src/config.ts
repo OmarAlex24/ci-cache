@@ -1,11 +1,16 @@
 import type { Env } from "./env.ts";
 import { HttpError } from "./errors.ts";
 
+export type SandboxMainReadonly = "auto" | "true" | "false";
+
 export interface Config {
   audience: string;
   allowedOwners: ReadonlySet<string>;
   mainWriteEvents: ReadonlySet<string>;
   mainRefs: ReadonlySet<string>;
+  sandboxMainReadonly: SandboxMainReadonly;
+  sharedRamaRepos: ReadonlySet<number>;
+  sharedRamaAllowPublic: boolean;
   sessionTtlSeconds: number;
   /** Per-object cap on PUT. 100 MB = a Worker's request body limit (Free/Pro plans). */
   maxArtifactBytes: number;
@@ -68,6 +73,35 @@ function dataset(value: string | undefined): string {
   return name;
 }
 
+function sandboxMainReadonly(value: string | undefined): SandboxMainReadonly {
+  if (value === undefined || value.trim() === "") return "auto";
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "auto" || normalized === "true" || normalized === "false") return normalized;
+  throw misconfigured();
+}
+
+function repoIdSet(value: string | undefined): Set<number> {
+  if (value === undefined || value.trim() === "") return new Set();
+  const ids = new Set<number>();
+  for (const raw of value.split(",")) {
+    const item = raw.trim();
+    if (item === "") continue;
+    if (!/^[1-9][0-9]{0,15}$/u.test(item)) throw misconfigured();
+    const parsed = Number(item);
+    if (!Number.isSafeInteger(parsed)) throw misconfigured();
+    ids.add(parsed);
+  }
+  return ids;
+}
+
+function bool(value: string | undefined, fallback: boolean): boolean {
+  if (value === undefined || value.trim() === "") return fallback;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "true") return true;
+  if (normalized === "false") return false;
+  throw misconfigured();
+}
+
 const misconfigured = () => new HttpError(500, "misconfigured", "The service is not configured");
 
 export function readConfig(env: Env): Config {
@@ -77,6 +111,9 @@ export function readConfig(env: Env): Config {
     allowedOwners: list(env.ALLOWED_OWNERS, "", true),
     mainWriteEvents: list(env.MAIN_WRITE_EVENTS, DEFAULT_MAIN_WRITE_EVENTS),
     mainRefs: list(env.MAIN_REFS, DEFAULT_MAIN_REFS),
+    sandboxMainReadonly: sandboxMainReadonly(env.SANDBOX_MAIN_READONLY),
+    sharedRamaRepos: repoIdSet(env.SHARED_RAMA_REPOS),
+    sharedRamaAllowPublic: bool(env.SHARED_RAMA_ALLOW_PUBLIC, false),
     sessionTtlSeconds: positiveInt(env.SESSION_TTL_SECONDS, DEFAULT_SESSION_TTL_SECONDS),
     maxArtifactBytes: positiveInt(env.MAX_ARTIFACT_BYTES, DEFAULT_MAX_ARTIFACT_BYTES),
     maxArchiveBytes: positiveInt(env.MAX_ARCHIVE_BYTES, DEFAULT_MAX_ARCHIVE_BYTES),

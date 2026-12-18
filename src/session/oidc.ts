@@ -9,8 +9,8 @@ import {
 
 import type { Config } from "../config.ts";
 import { forbidden, HttpError, unauthorized } from "../errors.ts";
-import { resolveTier } from "./policy.ts";
-import type { Tier } from "./token.ts";
+import { resolveCiPool, resolveTier, type RepositoryVisibility } from "./policy.ts";
+import type { SessionPool, Tier } from "./token.ts";
 
 export const GITHUB_OIDC_ISSUER = "https://token.actions.githubusercontent.com";
 
@@ -32,12 +32,26 @@ export interface CiIdentity {
   repo: string;
   tier: Tier;
   branch: string;
+  baseBranch?: string;
+  pool?: SessionPool;
 }
 
 function stringClaim(payload: Record<string, unknown>, name: string): string {
   const value = payload[name];
   if (typeof value !== "string" || value === "" || value.length > 512) throw unauthorized();
   return value;
+}
+
+function optionalStringClaim(payload: Record<string, unknown>, name: string): string | undefined {
+  const value = payload[name];
+  if (typeof value !== "string" || value === "" || value.length > 512) return undefined;
+  return value;
+}
+
+function visibilityClaim(payload: Record<string, unknown>): RepositoryVisibility | undefined {
+  const value = payload.repository_visibility;
+  if (value === "public" || value === "private" || value === "internal") return value;
+  return undefined;
 }
 
 /**
@@ -100,14 +114,28 @@ export async function verifyGithubOidc(
   const repoId = Number(repoIdText);
   if (!Number.isSafeInteger(repoId)) throw unauthorized();
 
-  const headRef = payload.head_ref;
-  const { tier, branch } = resolveTier(
+  const eventName = stringClaim(payload, "event_name");
+  const ref = stringClaim(payload, "ref");
+  const headRef = optionalStringClaim(payload, "head_ref");
+  const baseRef = optionalStringClaim(payload, "base_ref");
+  const visibility = visibilityClaim(payload);
+  const { tier, branch, baseBranch } = resolveTier(
     {
-      event_name: stringClaim(payload, "event_name"),
-      ref: stringClaim(payload, "ref"),
-      head_ref: typeof headRef === "string" && headRef !== "" ? headRef : undefined,
+      event_name: eventName,
+      ref,
+      head_ref: headRef,
+      base_ref: baseRef,
+      repository_visibility: visibility,
     },
     config,
   );
-  return { repoId, repo: stringClaim(payload, "repository"), tier, branch };
+  const pool = resolveCiPool(repoId, tier, { event_name: eventName, repository_visibility: visibility }, config);
+  return {
+    repoId,
+    repo: stringClaim(payload, "repository"),
+    tier,
+    branch,
+    ...(baseBranch !== undefined ? { baseBranch } : {}),
+    ...(pool !== undefined ? { pool } : {}),
+  };
 }

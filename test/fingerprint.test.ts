@@ -6,6 +6,7 @@ import { createApp } from "../src/app.ts";
 import { branchKey } from "../src/crypto.ts";
 import { MAX_FINGERPRINT_BYTES } from "../src/fingerprint/routes.ts";
 import type { SessionClaims } from "../src/session/token.ts";
+import { sharedPoolKey } from "../src/storage/tiers.ts";
 import { TEST_REPO_ID } from "./bindings.ts";
 import { sessionToken } from "./helpers.ts";
 
@@ -130,5 +131,46 @@ describe("/v1/fingerprint", () => {
     await get(pr(branch));
     await get(pr(fresh("none")));
     expect(metrics).toEqual([]);
+  });
+
+  it("shared-pool sandbox writes both branch and shared fingerprints; shared-pool CI falls back to shared when own branch is absent", async () => {
+    const repoId = TEST_REPO_ID + 2000 + n;
+    const branchA = fresh("feature/shared-a");
+    const branchB = fresh("feature/shared-b");
+    const sharedSandboxA: Who = { repoId, tier: "rama", branch: branchA, kind: "sandbox", pool: "shared" };
+    const sharedCiA: Who = { repoId, tier: "rama", branch: branchA, kind: "ci", pool: "shared" };
+    const sharedCiB: Who = { repoId, tier: "rama", branch: branchB, kind: "ci", pool: "shared" };
+    const nonSharedCiB: Who = { repoId, tier: "rama", branch: branchB, kind: "ci" };
+
+    expect((await put(sharedSandboxA, "fp-from-branch-a\n")).status).toBe(204);
+    expect(await (await env.CACHE.get(`ramas/${repoId}/${await branchKey(branchA)}/fingerprint/sandbox`))?.text()).toBe(
+      "fp-from-branch-a\n",
+    );
+    expect(await (await env.CACHE.get(`ramas/${repoId}/${await sharedPoolKey()}/fingerprint/sandbox`))?.text()).toBe(
+      "fp-from-branch-a\n",
+    );
+
+    // Renamed / different branch in shared pool falls back to shared sandbox fingerprint
+    const fallback = await get(sharedCiB);
+    expect(fallback.status).toBe(200);
+    expect(fallback.headers.get("x-fingerprint-kind")).toBe("sandbox");
+    expect(fallback.headers.get("x-fingerprint-source")).toBe("shared");
+    expect(await fallback.text()).toBe("fp-from-branch-a\n");
+
+    // Non-shared CI does NOT see the shared sandbox fingerprint
+    expect((await get(nonSharedCiB)).status).toBe(404);
+
+    // Own branch fingerprint still wins over a newer shared fingerprint
+    const sharedSandboxB: Who = { repoId, tier: "rama", branch: branchB, kind: "sandbox", pool: "shared" };
+    expect((await put(sharedSandboxB, "fp-from-branch-b\n")).status).toBe(204);
+    const ownWins = await get(sharedCiA);
+    expect(ownWins.status).toBe(200);
+    expect(ownWins.headers.get("x-fingerprint-source")).toBe("branch");
+    expect(await ownWins.text()).toBe("fp-from-branch-a\n");
+
+    // Sandbox main-ro cannot write and has no counterpart
+    const sandboxMainRo: Who = { repoId, tier: "main-ro", branch: "main", kind: "sandbox" };
+    expect((await put(sandboxMainRo, "nope")).status).toBe(403);
+    expect((await get(sandboxMainRo)).status).toBe(404);
   });
 });

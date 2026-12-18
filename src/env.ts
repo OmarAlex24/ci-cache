@@ -9,7 +9,7 @@ export interface Env {
 
   /** Secret: HMAC key for session tokens (≥ 32 characters). */
   SESSION_SECRET: string;
-  /** Secret: JSON `{ "<sha256 hex of the key>": { repoId, repo, label, branches? } }` (src/session/keys.ts). */
+  /** Secret: JSON `{ "<sha256 hex of the key>": { repoId, repo, label, branches?, sharedPool? } }` (src/session/keys.ts). */
   SANDBOX_KEYS?: string;
   /** Secret: JSON `{ "<sha256 hex of the key>": { label, repoIds? } }`, read-only keys for /v1/stats. */
   STATS_KEYS?: string;
@@ -40,6 +40,12 @@ export interface Env {
   ARCHIVE_KEEP_GENERATIONS_BRANCH?: string;
   /** "false" turns off the rate limit on failed credentials (the binding sets the number). */
   RATE_LIMIT_BAD_CREDENTIALS?: string;
+  /** Sandbox sessions on MAIN_REFS: "auto" (default), "true" (always main-ro), or "false" (legacy rama). */
+  SANDBOX_MAIN_READONLY?: string;
+  /** Comma-separated positive integer GitHub repoIds opted into the shared non-main pool. */
+  SHARED_RAMA_REPOS?: string;
+  /** "true" allows public repos in SHARED_RAMA_REPOS to enter the shared pool via OIDC (default "false"). */
+  SHARED_RAMA_ALLOW_PUBLIC?: string;
 }
 
 declare global {

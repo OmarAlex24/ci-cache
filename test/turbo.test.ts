@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { createApp } from "../src/app.ts";
 import { branchKey } from "../src/crypto.ts";
 import type { SessionClaims } from "../src/session/token.ts";
+import { sharedPoolKey } from "../src/storage/tiers.ts";
 import { TEST_REPO_ID, TEST_SANDBOX_KEY } from "./bindings.ts";
 import { sessionToken } from "./helpers.ts";
 
@@ -147,6 +148,104 @@ describe("Turbo: tiers and fallback", () => {
     const back = new Uint8Array(await (await call(main, `/v8/artifacts/${hash}`)).arrayBuffer());
     expect(back.length).toBe(data.length);
     expect(back.every((v, i) => v === data[i])).toBe(true);
+  });
+
+  it("stacked PR reads [own, main, base]: main beats base, and base hits when missing from own and main", async () => {
+    const parent = "stack/parent-turbo";
+    const child = "stack/child-turbo";
+    const childPr: Who = { tier: "rama", branch: child, baseBranch: parent, kind: "ci" };
+
+    const onlyBase = freshHash();
+    await put(sandbox(parent), onlyBase, "from-base");
+
+    const mainAndBase = freshHash();
+    await put(sandbox(parent), mainAndBase, "from-base-shadow");
+    await put(main, mainAndBase, "from-main");
+
+    const allThree = freshHash();
+    await put(sandbox(parent), allThree, "from-base");
+    await put(main, allThree, "from-main");
+    await put(sandbox(child), allThree, "from-own");
+
+    const points: AnalyticsEngineDataPoint[] = [];
+    const testEnv = { ...env, METRICS: { writeDataPoint: (point?: AnalyticsEngineDataPoint) => void points.push(point!) } };
+
+    const hitBase = await call(childPr, `/v8/artifacts/${onlyBase}`, {}, testEnv);
+    expect(hitBase.status).toBe(200);
+    expect(await hitBase.text()).toBe("from-base");
+    expect(points.at(-1)?.blobs?.slice(4, 7)).toEqual(["hit", "sandbox", child]);
+
+    const hitMain = await call(childPr, `/v8/artifacts/${mainAndBase}`, {}, testEnv);
+    expect(hitMain.status).toBe(200);
+    expect(await hitMain.text()).toBe("from-main");
+    expect(points.at(-1)?.blobs?.slice(4, 7)).toEqual(["hit-main", "ci", child]);
+
+    const hitOwn = await call(childPr, `/v8/artifacts/${allThree}`, {}, testEnv);
+    expect(hitOwn.status).toBe(200);
+    expect(await hitOwn.text()).toBe("from-own");
+
+    // Batch query respects [own, main, base] too
+    const batch = await call(childPr, "/v8/artifacts", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ hashes: [onlyBase, mainAndBase, allThree] }),
+    });
+    expect(await batch.json()).toEqual({
+      [onlyBase]: { size: "from-base".length, taskDurationMs: 0 },
+      [mainAndBase]: { size: "from-main".length, taskDurationMs: 0 },
+      [allThree]: { size: "from-own".length, taskDurationMs: 0 },
+    });
+  });
+
+  it("shared pool reuses across branches while main/ always wins and never reads shared", async () => {
+    const sharedSandbox: Who = { tier: "rama", branch: "feat/writer", kind: "sandbox", pool: "shared" };
+    const sharedCi: Who = { tier: "rama", branch: "feat/reader", kind: "ci", pool: "shared" };
+    const sharedHash = freshHash();
+
+    expect((await put(sharedSandbox, sharedHash, "shared-payload")).status).toBe(202);
+    expect(await env.CACHE.head(`ramas/${TEST_REPO_ID}/${await sharedPoolKey()}/turbo/${sharedHash}`)).not.toBeNull();
+    expect(await env.CACHE.head(`ramas/${TEST_REPO_ID}/${await branchKey("feat/writer")}/turbo/${sharedHash}`)).toBeNull();
+
+    const points: AnalyticsEngineDataPoint[] = [];
+    const testEnv = { ...env, METRICS: { writeDataPoint: (point?: AnalyticsEngineDataPoint) => void points.push(point!) } };
+
+    // Another branch in the shared pool hits and records its own branch in AE blob7
+    const hit = await call(sharedCi, `/v8/artifacts/${sharedHash}`, {}, testEnv);
+    expect(hit.status).toBe(200);
+    expect(await hit.text()).toBe("shared-payload");
+    expect(points.at(-1)?.blobs?.slice(4, 7)).toEqual(["hit", "sandbox", "feat/reader"]);
+
+    // main and main-ro NEVER read shared
+    expect((await call(main, `/v8/artifacts/${sharedHash}`)).status).toBe(404);
+    expect((await call(mainRo, `/v8/artifacts/${sharedHash}`)).status).toBe(404);
+
+    // main/ ALWAYS beats shared
+    const shadowHash = freshHash();
+    await put(sharedSandbox, shadowHash, "from-shared");
+    await put(main, shadowHash, "from-main");
+    const mainWins = await call(sharedCi, `/v8/artifacts/${shadowHash}`, {}, testEnv);
+    expect(await mainWins.text()).toBe("from-main");
+    expect(points.at(-1)?.blobs?.slice(4, 7)).toEqual(["hit-main", "ci", "feat/reader"]);
+
+    // Shared-pool CI with hasBoundKeys reads [main, own, shared], reusing branch-bound sandbox writes
+    const boundHash = freshHash();
+    await put(sandbox("agent/bound-1"), boundHash, "from-bound-own");
+    const ciWithoutBound: Who = { tier: "rama", branch: "agent/bound-1", kind: "ci", pool: "shared" };
+    const ciWithBound: Who = { tier: "rama", branch: "agent/bound-1", kind: "ci", pool: "shared", hasBoundKeys: true };
+    expect((await call(ciWithoutBound, `/v8/artifacts/${boundHash}`)).status).toBe(404);
+    expect(await (await call(ciWithBound, `/v8/artifacts/${boundHash}`)).text()).toBe("from-bound-own");
+
+    // And main still beats own and shared when hasBoundKeys is true
+    const tripleHash = freshHash();
+    await put(sharedSandbox, tripleHash, "from-shared");
+    await put(sandbox("agent/bound-1"), tripleHash, "from-own");
+    await put(main, tripleHash, "from-main");
+    expect(await (await call(ciWithBound, `/v8/artifacts/${tripleHash}`)).text()).toBe("from-main");
+
+    // Sandbox main-ro reads main/ and gets 403 on PUT
+    const sandboxMainRo: Who = { tier: "main-ro", branch: "main", kind: "sandbox" };
+    expect(await (await call(sandboxMainRo, `/v8/artifacts/${tripleHash}`)).text()).toBe("from-main");
+    expect((await put(sandboxMainRo, freshHash(), "nope")).status).toBe(403);
   });
 });
 

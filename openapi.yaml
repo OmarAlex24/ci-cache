@@ -73,19 +73,40 @@ paths:
         is in `ALLOWED_OWNERS`. The tier is decided in this order:
 
         1. `event_name` ∈ `MAIN_WRITE_EVENTS` and `ref` ∈ `MAIN_REFS` → `main`
-        2. non-empty `head_ref` (pull_request, pull_request_target) → `rama` = `head_ref`
-        3. `ref` ∈ `MAIN_REFS` (schedule, workflow_dispatch, ...) → `main-ro`
-        4. any other ref → `rama` = the ref name without `refs/heads/`
+        2. `event_name == pull_request_target` → isolated `rama` with `branch = prt/<head_ref>`
+           (or `main-ro` if `head_ref` is absent on `MAIN_REFS`); never gets `baseBranch` and
+           never enters the shared pool, so external fork PRs cannot collide with internal branches
+        3. non-empty `head_ref` (`pull_request`) → `rama` = `head_ref`, plus `baseBranch = base_ref`
+           when `base_ref` differs from `head_ref` and `refs/heads/<base_ref>` is not in `MAIN_REFS`
+        4. `ref` ∈ `MAIN_REFS` (`schedule`, `workflow_dispatch`, ...) → `main-ro`
+        5. any other ref (branch `push`, `merge_group`, tag, ...) → `rama` = the ref name without `refs/heads/`
 
-        With a sandbox key (`Authorization: Bearer sk_...`) the body must include `branch`;
-        the tier is ALWAYS `rama`, even if the branch is named `main`. A key whose
-        `SANDBOX_KEYS` entry has `branches` patterns only gets a session for a branch that
+        With a sandbox key (`Authorization: Bearer sk_...`) the body must include `branch`
+        and may include `baseBranch`. A key whose `SANDBOX_KEYS` entry has `branches` patterns
+        only gets a session when `branch` (and any non-main `baseBranch` different from `branch`)
         matches one of them (`*` within one path segment, `**` across `/`); any other branch
-        gets a 403, which does not count against the bad-credential rate limit. In the OIDC
-        case the body is ignored.
+        gets a 403, which does not count against the bad-credential rate limit. On a branch in
+        `MAIN_REFS`, `SANDBOX_MAIN_READONLY` controls whether the sandbox receives read-only
+        `main-ro` (`true`: always; `auto`: when `X-CI-Cache-RO-Capable: 1` is sent; `false`:
+        legacy `rama`). The capability header can only narrow a `MAIN_REFS` sandbox session to
+        `main-ro`, never widen permissions. In the OIDC case the body and capability header are ignored.
+
+        Repositories whose numeric id is in `SHARED_RAMA_REPOS` opt `rama` sessions into the
+        shared non-main pool (`pool: "shared"`), except `pull_request_target`, public/unverified
+        OIDC visibility (unless `SHARED_RAMA_ALLOW_PUBLIC=true`), branch-bound sandbox keys, and
+        sandbox keys with `sharedPool: false`.
       security:
         - githubOidc: []
         - sandboxKey: []
+      parameters:
+        - name: X-CI-Cache-RO-Capable
+          in: header
+          required: false
+          description: >-
+            Sandbox key only. Set to `1` to advertise read-only `main-ro` support so
+            `SANDBOX_MAIN_READONLY=auto` narrows `MAIN_REFS` sandbox sessions to `main-ro`.
+            Cannot widen permissions or choose a writable tier.
+          schema: { type: string, enum: ["1"] }
       requestBody:
         required: false
         content:
@@ -142,7 +163,10 @@ paths:
       tags: [turbo]
       summary: Queries several artifacts at once
       operationId: artifactQuery
-      description: Applies the same fallback as GET for each hash (`rama` tier → its branch, then main/). Non-hex hashes return `null`. At most 1000 hashes.
+      description: >-
+        Applies the same fallback as GET for each hash (`rama`: own → main/ → optional base,
+        or main/ → [own →] shared for shared-pool repos). Non-hex hashes return `null`. At
+        most 1000 hashes.
       security: [{ sessionToken: [] }]
       parameters:
         - $ref: "#/components/parameters/TeamId"
@@ -196,8 +220,12 @@ paths:
       summary: Downloads an artifact
       operationId: downloadArtifact
       description: |
-        `main` and `main-ro` tiers: read `main/<repoId>/turbo/<hash>`. `rama` tier: reads
-        `ramas/<repoId>/<branchKey>/turbo/<hash>` and, if missing, `main/<repoId>/turbo/<hash>`.
+        `main` and `main-ro` tiers: read `main/<repoId>/turbo/<hash>`.
+        Per-branch `rama` tier: reads `ramas/<repoId>/<branchKey>/turbo/<hash>`, then `main/`,
+        and if the session carries a stacked `baseBranch`, `ramas/<repoId>/<baseKey>/turbo/<hash>`.
+        Shared-pool `rama` tier (`pool: "shared"`): reads `main/` first (so `main/` always wins),
+        then `own` for CI when the repo has isolated/branch-bound sandbox keys, then the repo's
+        shared non-main prefix under `ramas/`.
       security: [{ sessionToken: [] }]
       responses:
         "200":
@@ -356,8 +384,10 @@ paths:
       summary: Downloads a Go build cache object
       operationId: downloadGoObject
       description: |
-        `main` and `main-ro` tiers read `main/<repoId>/go/<actionId>`. The `rama` tier reads
-        `ramas/<repoId>/<branchKey>/go/<actionId>` and, if missing, falls back to `main/`.
+        `main` and `main-ro` tiers read `main/<repoId>/go/<actionId>`. Per-branch `rama` reads
+        `ramas/<repoId>/<branchKey>/go/<actionId>`, then `main/`, and then the stacked
+        `baseBranch` if present. Shared-pool `rama` reads `main/` first, then `own` (CI on repos
+        with isolated/branch-bound sandbox keys), then the shared non-main prefix under `ramas/`.
       security: [{ sessionToken: [] }]
       parameters:
         - name: x-go-accept-encoding
@@ -465,9 +495,11 @@ paths:
       summary: Resolves an archive key exactly or by restore-key prefixes
       operationId: resolveArchive
       description: |
-        Exact keys are checked in the branch prefix and main/ (when the tier can read it).
-        On an exact miss, `restoreKeys` are tried in the client's declared order and the
-        newest live manifest under each prefix wins. `lookupOnly` suppresses the miss metric.
+        Archives stay per-branch even for repos in `SHARED_RAMA_REPOS` so branch-level
+        generation pruning never evicts other branches' archives. Exact keys and `restoreKeys`
+        prefixes are checked in order: `[own, base, main]` when the session has a stacked
+        `baseBranch`, `[own, main]` for ordinary `rama` sessions, and `[main]` for `main`/`main-ro`.
+        Within each prefix, the newest live manifest wins. `lookupOnly` suppresses the miss metric.
       security: [{ sessionToken: [] }]
       requestBody:
         required: true
@@ -490,7 +522,7 @@ paths:
         in: path
         required: true
         description: Which server-side read prefix to use; never a client-supplied R2 prefix.
-        schema: { type: string, enum: [own, main] }
+        schema: { type: string, enum: [own, base, main] }
       - name: blobId
         in: path
         required: true
@@ -531,6 +563,7 @@ paths:
               schema: { type: string, contentMediaType: application/octet-stream }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
         "416": { description: "Invalid, unsatisfiable or multi-range Range header" }
         "429": { $ref: "#/components/responses/TooManyRequests" }
@@ -543,6 +576,7 @@ paths:
         "200": { description: "Exists, with the same object headers as GET" }
         "400": { description: Invalid source or blob id }
         "401": { description: Missing or invalid token }
+        "403": { description: This token cannot read that archive tier }
         "404": { description: Does not exist }
         "429": { description: Too many requests without a valid credential from this IP }
 
@@ -683,7 +717,9 @@ paths:
 
       One object per tier, repository, branch and session kind, under the session's own
       tier prefix (so the existing lifecycle rules expire it):
-      `ramas/<repoId>/<branchKey>/fingerprint/<sandbox|ci>` or `main/<repoId>/fingerprint/ci`.
+      `ramas/<repoId>/<branchKey>/fingerprint/<sandbox|ci>` or `main/<repoId>/fingerprint/ci`
+      (shared-pool sandboxes also mirror their latest copy to
+      `ramas/<repoId>/<sharedPoolKey>/fingerprint/sandbox` for renamed-branch / shared-pool CI).
       The session decides everything: no request field picks the branch or the kind, and
       there are no listings. Fingerprints are not counted in the metrics.
     put:
@@ -716,7 +752,8 @@ paths:
       summary: Returns the fingerprint to compare against
       operationId: getFingerprint
       description: |
-        - branch-tier CI (`rama`, kind `ci`): the sandbox fingerprint of its own branch;
+        - branch-tier CI (`rama`, kind `ci`): the sandbox fingerprint of its own branch (and,
+          for `pool: "shared"` sessions, falling back to the repo's latest shared sandbox copy);
         - sandbox: the CI fingerprint of its branch, otherwise main's CI fingerprint;
         - `main` and `main-ro`: none (404).
       security: [{ sessionToken: [] }]
@@ -728,8 +765,8 @@ paths:
               description: Who wrote it.
               schema: { type: string, enum: [sandbox, ci] }
             X-Fingerprint-Source:
-              description: "`branch` (the session's branch) or `main`."
-              schema: { type: string, enum: [branch, main] }
+              description: "`branch` (the session's branch), `shared` (the repo's shared non-main pool), or `main`."
+              schema: { type: string, enum: [branch, shared, main] }
             Last-Modified:
               schema: { type: string }
             Cache-Control:
@@ -1040,17 +1077,29 @@ components:
           minLength: 1
           maxLength: 255
           description: Sandbox key only. A git branch (no spaces, control characters, `~^:?*[\`, `..`, or leading or trailing `/`).
+        baseBranch:
+          type: string
+          minLength: 1
+          maxLength: 255
+          description: Optional stacked-PR parent branch (sandbox key only, same validation as `branch`; omitted if equal to `branch` or in `MAIN_REFS`, and checked against `branches` patterns if the key is branch-bound).
     SessionResponse:
       type: object
       required: [token, expiresAt, repoId, repo, tier, branch, kind]
       properties:
-        token: { type: string, description: "Session token for /v8 and /dav" }
+        token: { type: string, description: "Session token for /v8, /dav, /v1/go, /v1/archive and /v1/fingerprint" }
         expiresAt: { type: string, format: date-time }
         repoId: { type: integer }
         repo: { type: string, examples: [acme/widgets] }
         tier: { $ref: "#/components/schemas/Tier" }
         branch: { type: string }
         kind: { $ref: "#/components/schemas/SessionKind" }
+        pool:
+          type: string
+          enum: [branch, shared]
+          description: "`shared` when the session uses the repo's opt-in shared non-main pool; otherwise `branch`."
+        baseBranch:
+          type: string
+          description: Present on stacked-PR sessions whose parent branch is not in `MAIN_REFS`.
     CachingStatusResponse:
       type: object
       required: [status]
@@ -1112,7 +1161,7 @@ components:
         hit: { type: boolean }
         exactMatch: { type: boolean }
         matchedKey: { type: string }
-        source: { type: string, enum: [own, main] }
+        source: { type: string, enum: [own, base, main] }
         tier: { type: string, enum: [rama, main] }
         blobId: { type: string }
         size: { type: integer, minimum: 1 }

@@ -5,13 +5,28 @@ import { untimed, type Timer } from "../timing.ts";
 /** Protocols that share the `<tier>/<repoId>[/<branchKey>]/<protocol>/...` layout. */
 export type Protocol = "turbo" | "sccache" | "go" | "archive";
 
-/** Where a read came from: the session's branch or main/. */
-export type ReadSource = "own" | "main";
+/** Where a read came from: own branch, stacked base branch, shared non-main pool, or main/. */
+export type ReadSource = "own" | "main" | "base" | "shared";
+
+/**
+ * Sentinel hashed by `branchKey()` for the opt-in shared non-main pool. Contains NUL (`\0`),
+ * which valid git branches and the sandbox `BRANCH` regex reject, so its 16-hex key under
+ * `ramas/<repoId>/<sharedPoolKey>/` cannot collide with any branch while remaining covered
+ * by `ramas-7d` and `src/storage/maintenance.ts`.
+ */
+export const SHARED_POOL_SENTINEL = "\0shared";
+
+let cachedSharedPoolKey: string | undefined;
+
+export async function sharedPoolKey(): Promise<string> {
+  cachedSharedPoolKey ??= await branchKey(SHARED_POOL_SENTINEL);
+  return cachedSharedPoolKey;
+}
 
 export interface TierLayout {
   /** Prefix the session writes to; null if it is read-only (main-ro). */
   write: string | null;
-  /** Read prefixes in order: its own first, then main/ if applicable. */
+  /** Read prefixes in priority order. */
   read: { prefix: string; source: ReadSource }[];
 }
 
@@ -23,11 +38,20 @@ export async function branchPrefix(repoId: number, branch: string, protocol: Pro
   return `ramas/${repoId}/${await branchKey(branch)}/${protocol}/`;
 }
 
+export async function sharedPrefix(repoId: number, protocol: Protocol): Promise<string> {
+  return `ramas/${repoId}/${await sharedPoolKey()}/${protocol}/`;
+}
+
 /**
  * Maps the session's tier to R2 prefixes:
  * - main:    reads and writes main/.
  * - main-ro: only reads main/ (never ramas/).
- * - rama:    (the branch tier) reads and writes its branch; if missing, reads main/.
+ * - rama (shared pool, exact protocols turbo/sccache/go): writes to the repo's shared pool
+ *   under ramas/; reads [main, shared] (or [main, own, shared] for CI when the repo also has
+ *   isolated/branch-bound sandbox keys). `main/` always wins over `shared`.
+ * - rama (archive, or per-branch exact protocols): writes to its own branch; reads
+ *   [own, main] normally, or with a stacked `baseBranch`: [own, main, base] for exact
+ *   protocols (`main/` beats untrusted `base`) and [own, base, main] for `archive`.
  */
 export async function tierLayout(session: SessionClaims, protocol: Protocol): Promise<TierLayout> {
   const main = mainPrefix(session.repoId, protocol);
@@ -37,8 +61,57 @@ export async function tierLayout(session: SessionClaims, protocol: Protocol): Pr
     case "main-ro":
       return { write: null, read: [{ prefix: main, source: "main" }] };
     case "rama": {
+      if (session.pool === "shared" && protocol !== "archive") {
+        const shared = await sharedPrefix(session.repoId, protocol);
+        if (session.kind === "ci" && session.hasBoundKeys === true) {
+          const own = await branchPrefix(session.repoId, session.branch, protocol);
+          return {
+            write: shared,
+            read: [
+              { prefix: main, source: "main" },
+              { prefix: own, source: "own" },
+              { prefix: shared, source: "shared" },
+            ],
+          };
+        }
+        return {
+          write: shared,
+          read: [
+            { prefix: main, source: "main" },
+            { prefix: shared, source: "shared" },
+          ],
+        };
+      }
       const own = await branchPrefix(session.repoId, session.branch, protocol);
-      return { write: own, read: [{ prefix: own, source: "own" }, { prefix: main, source: "main" }] };
+      const hasBase = session.baseBranch !== undefined && session.baseBranch !== session.branch;
+      if (!hasBase) {
+        return {
+          write: own,
+          read: [
+            { prefix: own, source: "own" },
+            { prefix: main, source: "main" },
+          ],
+        };
+      }
+      const base = await branchPrefix(session.repoId, session.baseBranch!, protocol);
+      if (protocol === "archive") {
+        return {
+          write: own,
+          read: [
+            { prefix: own, source: "own" },
+            { prefix: base, source: "base" },
+            { prefix: main, source: "main" },
+          ],
+        };
+      }
+      return {
+        write: own,
+        read: [
+          { prefix: own, source: "own" },
+          { prefix: main, source: "main" },
+          { prefix: base, source: "base" },
+        ],
+      };
     }
   }
 }
@@ -47,6 +120,7 @@ export async function tierLayout(session: SessionClaims, protocol: Protocol): Pr
  * Cache fingerprints (`scripts/cache-fingerprint.sh` output) live under the session's own
  * tier prefix, so the two lifecycle rules (`ramas-7d`, `main-30d`) cover them too:
  *   ramas/<repoId>/<branchKey>/fingerprint/<kind>   (kind = sandbox | ci)
+ *   ramas/<repoId>/<sharedPoolKey>/fingerprint/sandbox  (latest copy for shared-pool sandboxes)
  *   main/<repoId>/fingerprint/ci
  * Not a `Protocol`: fingerprints are not cache objects and never reach the metrics.
  */
@@ -56,13 +130,17 @@ export interface FingerprintLocation {
   source: ReadSource;
 }
 
-async function branchFingerprintKey(session: SessionClaims, kind: SessionKind): Promise<string> {
-  return `ramas/${session.repoId}/${await branchKey(session.branch)}/fingerprint/${kind}`;
+async function branchFingerprintKey(repoId: number, branch: string, kind: SessionKind): Promise<string> {
+  return `ramas/${repoId}/${await branchKey(branch)}/fingerprint/${kind}`;
+}
+
+export async function sharedFingerprintKey(repoId: number, kind: SessionKind): Promise<string> {
+  return `ramas/${repoId}/${await sharedPoolKey()}/fingerprint/${kind}`;
 }
 
 const mainFingerprintKey = (repoId: number) => `main/${repoId}/fingerprint/ci`;
 
-/** Where the session writes its own fingerprint; null on main-ro (read-only). */
+/** Where the session writes its primary fingerprint; null on main-ro (read-only). */
 export async function ownFingerprintKey(session: SessionClaims): Promise<string | null> {
   switch (session.tier) {
     case "main":
@@ -70,23 +148,48 @@ export async function ownFingerprintKey(session: SessionClaims): Promise<string 
     case "main-ro":
       return null;
     case "rama":
-      return branchFingerprintKey(session, session.kind);
+      return branchFingerprintKey(session.repoId, session.branch, session.kind);
   }
 }
 
 /**
+ * All keys written on `PUT /v1/fingerprint` (empty on `main-ro`).
+ * Shared-pool sandboxes write both their per-branch fingerprint and the repo's shared
+ * sandbox fingerprint so renamed-branch / shared-pool PR CI can still compare.
+ */
+export async function ownFingerprintKeys(session: SessionClaims): Promise<string[]> {
+  const primary = await ownFingerprintKey(session);
+  if (primary === null) return [];
+  if (session.tier === "rama" && session.kind === "sandbox" && session.pool === "shared") {
+    return [primary, await sharedFingerprintKey(session.repoId, "sandbox")];
+  }
+  return [primary];
+}
+
+/**
  * The fingerprint a session compares itself against, in order:
- * - branch-tier CI: the sandbox fingerprint of its own branch;
+ * - branch-tier CI: the sandbox fingerprint of its own branch (and, when in the shared
+ *   pool, the repo's latest shared sandbox fingerprint as fallback);
  * - sandbox: the CI fingerprint of its branch, then main's CI fingerprint;
  * - main and main-ro: none (nothing writes a counterpart there).
  */
 export async function counterpartFingerprints(session: SessionClaims): Promise<FingerprintLocation[]> {
   if (session.tier !== "rama") return [];
   if (session.kind === "ci") {
-    return [{ key: await branchFingerprintKey(session, "sandbox"), kind: "sandbox", source: "own" }];
+    const locations: FingerprintLocation[] = [
+      { key: await branchFingerprintKey(session.repoId, session.branch, "sandbox"), kind: "sandbox", source: "own" },
+    ];
+    if (session.pool === "shared") {
+      locations.push({
+        key: await sharedFingerprintKey(session.repoId, "sandbox"),
+        kind: "sandbox",
+        source: "shared",
+      });
+    }
+    return locations;
   }
   return [
-    { key: await branchFingerprintKey(session, "ci"), kind: "ci", source: "own" },
+    { key: await branchFingerprintKey(session.repoId, session.branch, "ci"), kind: "ci", source: "own" },
     { key: mainFingerprintKey(session.repoId), kind: "ci", source: "main" },
   ];
 }

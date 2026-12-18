@@ -6,22 +6,28 @@ import { badRequest, forbidden, unauthorized } from "../errors.ts";
 import { readBearer, readSmallJson } from "../http.ts";
 import { countingFailures, rejectCredential } from "../ratelimit.ts";
 import type { AppEnv } from "../types.ts";
-import { branchAllowed, findSandboxKey } from "./keys.ts";
+import { branchAllowed, findSandboxKey, repoHasBoundSandboxKeys } from "./keys.ts";
 import { verifyGithubOidc } from "./oidc.ts";
+import { resolveSandboxPool, resolveSandboxTier } from "./policy.ts";
 import { signSession, type SessionClaims } from "./token.ts";
 
 export const SANDBOX_KEY_PREFIX = "sk_";
+export const RO_CAPABLE_HEADER = "x-ci-cache-ro-capable";
 
 // Git-style branch name: no spaces or control characters, no `~^:?*[\`, no `..`,
 // no leading or trailing `/`. It is only used hashed in R2 keys.
 // oxlint-disable-next-line no-control-regex -- excluding control characters is exactly the intent
 const BRANCH = /^(?!.*\.\.)(?!\/)(?!.*\/$)[^\x00-\x20\x7f~^:?*[\\]{1,255}$/u;
 
-function readBranch(body: unknown): string {
+function readSandboxRequest(body: unknown): { branch: string; baseBranch?: string } {
   if (typeof body !== "object" || body === null) throw badRequest("Missing branch field");
-  const branch = (body as Record<string, unknown>).branch;
+  const input = body as Record<string, unknown>;
+  const branch = input.branch;
   if (typeof branch !== "string" || !BRANCH.test(branch)) throw badRequest("invalid branch");
-  return branch;
+  const baseBranch = input.baseBranch;
+  if (baseBranch === undefined) return { branch };
+  if (typeof baseBranch !== "string" || !BRANCH.test(baseBranch)) throw badRequest("invalid baseBranch");
+  return { branch, baseBranch };
 }
 
 export function sessionRoutes(deps: { jwks: JWTVerifyGetKey }) {
@@ -37,19 +43,49 @@ export function sessionRoutes(deps: { jwks: JWTVerifyGetKey }) {
 
     let claims: SessionClaims;
     if (credential.startsWith(SANDBOX_KEY_PREFIX)) {
-      const branch = readBranch(await readSmallJson(c, 4096));
+      const { branch, baseBranch: requestedBase } = readSandboxRequest(await readSmallJson(c, 4096));
       const entry = await findSandboxKey(c.env.SANDBOX_KEYS, credential);
       if (!entry) return rejectCredential(c, unauthorized());
       // A valid key on a branch outside its patterns: a plain 403, not counted against the
       // IP's bad-credential limit (the key is valid; CI runners and sandboxes share IPs).
       if (!branchAllowed(entry, branch)) throw forbidden();
-      // A sandbox key always gets the branch tier (`rama`), even if the branch is named main.
-      claims = { v: 1, repoId: entry.repoId, repo: entry.repo, tier: "rama", branch, kind: "sandbox", exp };
+      const roCapable = c.req.header(RO_CAPABLE_HEADER)?.trim() === "1";
+      const tier = resolveSandboxTier(branch, config, { roCapable });
+      let baseBranch: string | undefined;
+      if (
+        tier === "rama" &&
+        requestedBase !== undefined &&
+        requestedBase !== branch &&
+        !config.mainRefs.has(`refs/heads/${requestedBase}`)
+      ) {
+        if (!branchAllowed(entry, requestedBase)) throw forbidden();
+        baseBranch = requestedBase;
+      }
+      const pool = resolveSandboxPool(entry, tier, config);
+      claims = {
+        v: 1,
+        repoId: entry.repoId,
+        repo: entry.repo,
+        tier,
+        branch,
+        kind: "sandbox",
+        exp,
+        ...(baseBranch !== undefined ? { baseBranch } : {}),
+        ...(pool !== undefined ? { pool } : {}),
+      };
     } else {
       // A 401 (bad token) or 403 (owner not allowed) counts against the client IP's limit.
       // verifyGithubOidc rejects malformed or mis-addressed JWTs before fetching the JWKS.
       const identity = await countingFailures(c, () => verifyGithubOidc(credential, config, deps.jwks));
-      claims = { v: 1, ...identity, kind: "ci", exp };
+      const hasBoundKeys =
+        identity.pool === "shared" && repoHasBoundSandboxKeys(c.env.SANDBOX_KEYS, identity.repoId);
+      claims = {
+        v: 1,
+        ...identity,
+        ...(hasBoundKeys ? { hasBoundKeys: true } : {}),
+        kind: "ci",
+        exp,
+      };
     }
 
     c.header("cache-control", "no-store");
@@ -61,6 +97,8 @@ export function sessionRoutes(deps: { jwks: JWTVerifyGetKey }) {
       tier: claims.tier,
       branch: claims.branch,
       kind: claims.kind,
+      pool: claims.pool ?? "branch",
+      ...(claims.baseBranch !== undefined ? { baseBranch: claims.baseBranch } : {}),
     });
   });
 

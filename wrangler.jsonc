@@ -48,6 +48,13 @@
     "ARCHIVE_KEEP_GENERATIONS_MAIN": "3",
     "ARCHIVE_KEEP_GENERATIONS_BRANCH": "2",
     // "false" turns off the rate limit on failed credentials (the number is in `ratelimits`).
-    "RATE_LIMIT_BAD_CREDENTIALS": "true"
+    "RATE_LIMIT_BAD_CREDENTIALS": "true",
+    // Sandbox sessions on MAIN_REFS: "auto" issues main-ro when the client sends
+    // x-ci-cache-ro-capable: 1, "true" always issues main-ro, "false" keeps legacy rama.
+    "SANDBOX_MAIN_READONLY": "auto",
+    // Comma-separated numeric GitHub repoIds opted into the shared non-main pool under ramas/.
+    "SHARED_RAMA_REPOS": "",
+    // Safety guard: keep public repos out of SHARED_RAMA_REPOS unless explicitly set to "true".
+    "SHARED_RAMA_ALLOW_PUBLIC": "false"
   }
 }
