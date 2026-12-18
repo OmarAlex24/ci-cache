@@ -34,7 +34,8 @@ function sha256Bytes(buf) {
 }
 
 function makeFakeSessionToken(tier, branch = "feat/test") {
-  const payload = Buffer.from(JSON.stringify({ v: 1, tier, branch, repoId: 1, kind: "sandbox" })).toString("base64url");
+  const exp = Math.floor(Date.now() / 1000) + 3600;
+  const payload = Buffer.from(JSON.stringify({ v: 1, tier, branch, repoId: 1, kind: "sandbox", exp })).toString("base64url");
   return `${payload}.sig`;
 }
 
