@@ -456,7 +456,9 @@ export function archiveRoutes() {
   // Hono serves HEAD with this same handler and drops the body.
   app.get("/v1/archive/blobs/:source/:blobId", async (c) => {
     const source = c.req.param("source");
-    if (source !== "own" && source !== "main") throw badRequest("source must be own or main");
+    if (source !== "own" && source !== "main" && source !== "base") {
+      throw badRequest("source must be own, base or main");
+    }
     const blobId = c.req.param("blobId");
     if (!blobId || !BLOB_ID.test(blobId)) throw badRequest("invalid blob id");
     const session = c.get("session");

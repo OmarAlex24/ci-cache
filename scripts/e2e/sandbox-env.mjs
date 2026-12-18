@@ -91,7 +91,27 @@ try {
   console.log("2. branch named main");
   await git("checkout", "-q", "-b", "main");
   r = await sandboxEnv({ dir: repoDir, home });
-  check(r.code === 0 && claims(r.loaded.TURBO_TOKEN).tier === "rama" && claims(r.loaded.TURBO_TOKEN).branch === "main", "still the rama tier");
+  check(
+    r.code === 0 && claims(r.loaded.TURBO_TOKEN).tier === "main-ro" && claims(r.loaded.TURBO_TOKEN).branch === "main",
+    "ro-capable sandbox on main gets main-ro tier (no dead rama writes)",
+  );
+  check(
+    r.loaded.TURBO_CACHE === "local:rw,remote:r" && r.loaded.SCCACHE_WEBDAV_RW_MODE === "READ_ONLY",
+    "exports read-only client guards on main-ro",
+  );
+  const putMain = await fetch(`${worker.url}/dav/0/1/2/main-ro-denied`, {
+    method: "PUT",
+    body: "x",
+    headers: { authorization: `Bearer ${r.loaded.SCCACHE_WEBDAV_TOKEN}` },
+  });
+  check(putMain.status === 403, "main-ro sandbox token cannot write to /dav");
+  const legacyMain = await fetch(`${worker.url}/v1/session`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+    body: JSON.stringify({ branch: "main" }),
+  });
+  const legacyJson = await legacyMain.json();
+  check(legacyMain.status === 200 && legacyJson.tier === "rama", "legacy sandbox without X-Ci-Cache-Ro-Capable keeps rama under auto");
 
   console.log("3. detached HEAD");
   await git("checkout", "-q", "--detach");

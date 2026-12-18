@@ -16,6 +16,8 @@ export interface SandboxKeyEntry {
    * Absent means any branch. Present, it must hold 1 to 32 patterns.
    */
   branches?: string[];
+  /** Optional: set to false to keep this key out of a repo's shared non-main pool. */
+  sharedPool?: boolean;
 }
 
 const MAX_BRANCH_PATTERNS = 32;
@@ -54,7 +56,8 @@ function isSandboxEntry(value: unknown): value is SandboxKeyEntry {
     typeof v.repo === "string" &&
     v.repo !== "" &&
     typeof v.label === "string" &&
-    (v.branches === undefined || isBranchPatterns(v.branches))
+    (v.branches === undefined || isBranchPatterns(v.branches)) &&
+    (v.sharedPool === undefined || typeof v.sharedPool === "boolean")
   );
 }
 
@@ -105,6 +108,21 @@ export async function findKey<T>(entries: [string, T][], key: string): Promise<T
 
 export async function findSandboxKey(source: string | undefined, key: string): Promise<SandboxKeyEntry | undefined> {
   return findKey(sandboxEntries(source), key);
+}
+
+/**
+ * True if SANDBOX_KEYS has any key for `repoId` that writes to a per-branch prefix instead
+ * of the shared pool (`branches` patterns or `sharedPool: false`), so shared-pool CI knows
+ * to also check its own branch prefix. Never breaks OIDC sessions if SANDBOX_KEYS is malformed.
+ */
+export function repoHasBoundSandboxKeys(source: string | undefined, repoId: number): boolean {
+  try {
+    return sandboxEntries(source).some(
+      ([, entry]) => entry.repoId === repoId && (entry.branches !== undefined || entry.sharedPool === false),
+    );
+  } catch {
+    return false;
+  }
 }
 
 /**

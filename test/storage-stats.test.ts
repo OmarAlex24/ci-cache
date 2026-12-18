@@ -8,6 +8,7 @@ import { diffFingerprints } from "../src/fingerprint/diff.ts";
 import type { AnalyticsClient } from "../src/stats/analytics.ts";
 import { shapeBranches } from "../src/stats/queries.ts";
 import { runStorageMaintenance, STORAGE_SCAN_STATE_KEY, STORAGE_SNAPSHOT_KEY } from "../src/storage/maintenance.ts";
+import { sharedPoolKey } from "../src/storage/tiers.ts";
 import { TEST_REPO_ID, TEST_STATS_KEY, TEST_STATS_KEY_4242 } from "./bindings.ts";
 
 const app = createApp({ jwks: createLocalJWKSet({ keys: [] }), analytics: () => ({ query: async () => [] }) });
@@ -228,6 +229,27 @@ describe("runStorageMaintenance", () => {
     expect(await env.CACHE.head(STORAGE_SCAN_STATE_KEY)).toBeNull();
     expect(resumed.snapshot?.repos.find((entry) => entry.repoId === repoId)).toMatchObject({ totalBytes: 1001, totalObjects: 1001 });
   }, 20000);
+
+  it("accounts shared-pool objects under ramas/<repoId>/<sharedPoolKey>/ without errors", async () => {
+    const repoId = 888003;
+    const pool = await sharedPoolKey();
+    const turboBytes = await put(`ramas/${repoId}/${pool}/turbo/abcd`, "12345");
+    const sccacheBytes = await put(`ramas/${repoId}/${pool}/sccache/a/b/c`, "123");
+    const fpBytes = await put(`ramas/${repoId}/${pool}/fingerprint/sandbox`, "fp");
+
+    const result = await runStorageMaintenance(env);
+    expect(result.completed).toBe(true);
+    const repo = result.snapshot?.repos.find((entry) => entry.repoId === repoId);
+    expect(repo).toMatchObject({
+      totalBytes: turboBytes + sccacheBytes + fpBytes,
+      totalObjects: 3,
+      activeBranches: 1,
+      rama: { bytes: turboBytes + sccacheBytes + fpBytes, objects: 3, branches: 1 },
+    });
+    expect(repo?.byProtocol.turbo).toEqual({ bytes: turboBytes, objects: 1 });
+    expect(repo?.byProtocol.sccache).toEqual({ bytes: sccacheBytes, objects: 1 });
+    expect(repo?.byProtocol.fingerprint).toEqual({ bytes: fpBytes, objects: 1 });
+  });
 });
 
 describe("GET /v1/stats/storage", () => {

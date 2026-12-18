@@ -124,6 +124,14 @@ describe("rate limit on requests without a valid credential", () => {
     const denied = () =>
       request("/v1/session", { ip, method: "POST", auth: `Bearer ${TEST_BOUND_KEY}`, body: JSON.stringify({ branch: "main" }) });
     for (let i = 0; i < LIMIT * 3; i++) expect((await denied()).status).toBe(403);
+    const deniedBase = () =>
+      request("/v1/session", {
+        ip,
+        method: "POST",
+        auth: `Bearer ${TEST_BOUND_KEY}`,
+        body: JSON.stringify({ branch: "agent/x", baseBranch: "secret/y" }),
+      });
+    for (let i = 0; i < LIMIT * 2; i++) expect((await deniedBase()).status).toBe(403);
     expect(calls).toEqual([]);
     // Past the threshold, the same IP still gets a session on an allowed branch.
     const allowed = await request("/v1/session", {

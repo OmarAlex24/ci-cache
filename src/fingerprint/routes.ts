@@ -2,7 +2,7 @@ import { Hono } from "hono";
 
 import { badRequest, forbidden, HttpError } from "../errors.ts";
 import { requireSession } from "../session/middleware.ts";
-import { counterpartFingerprints, ownFingerprintKey } from "../storage/tiers.ts";
+import { counterpartFingerprints, ownFingerprintKeys, type ReadSource } from "../storage/tiers.ts";
 import { timer } from "../timing.ts";
 import type { AppEnv } from "../types.ts";
 
@@ -10,20 +10,27 @@ import type { AppEnv } from "../types.ts";
 // own after getting a session, and the branch's CI downloads it to compare it with its own
 // and say which line would make the cache miss (setup/fingerprint-compare.sh).
 //   PUT /v1/fingerprint  stores the session's fingerprint under its own tier prefix
-//   GET /v1/fingerprint  returns the counterpart (CI on a branch → that branch's sandbox)
+//   GET /v1/fingerprint  returns the counterpart (CI on a branch → that branch's sandbox,
+//                        falling back to the shared sandbox copy on shared-pool repos)
 // One object per (tier, repo, branch, kind): no listings, no way to name another branch.
 
 export const MAX_FINGERPRINT_BYTES = 64 * 1024;
 const DECIMAL = /^[0-9]{1,15}$/u;
 const tooLarge = () => new HttpError(413, "payload_too_large", "The fingerprint exceeds 64 KB");
 
+function fingerprintSourceHeader(source: ReadSource): "branch" | "shared" | "main" {
+  if (source === "main") return "main";
+  if (source === "shared") return "shared";
+  return "branch";
+}
+
 export function fingerprintRoutes() {
   const app = new Hono<AppEnv>();
   app.use("/v1/fingerprint", requireSession);
 
   app.put("/v1/fingerprint", async (c) => {
-    const key = await ownFingerprintKey(c.get("session"));
-    if (key === null) throw forbidden("This token can only read main/");
+    const keys = await ownFingerprintKeys(c.get("session"));
+    if (keys.length === 0) throw forbidden("This token can only read main/");
     const declared = c.req.header("content-length");
     if (declared !== undefined && (!DECIMAL.test(declared) || Number(declared) > MAX_FINGERPRINT_BYTES)) {
       throw tooLarge();
@@ -33,7 +40,11 @@ export function fingerprintRoutes() {
     if (body.byteLength > MAX_FINGERPRINT_BYTES) throw tooLarge();
     if (body.byteLength === 0) throw badRequest("Empty fingerprint");
     await timer(c)("r2-put", () =>
-      c.env.CACHE.put(key, body, { httpMetadata: { contentType: "text/plain; charset=utf-8" } }),
+      Promise.all(
+        keys.map((key) =>
+          c.env.CACHE.put(key, body, { httpMetadata: { contentType: "text/plain; charset=utf-8" } }),
+        ),
+      ),
     );
     return c.body(null, 204);
   });
@@ -47,9 +58,9 @@ export function fingerprintRoutes() {
         "content-length": String(object.size),
         "cache-control": "no-store",
         "last-modified": object.uploaded.toUTCString(),
-        // Who wrote it and from where: sandbox|ci, branch|main.
+        // Who wrote it and from where: sandbox|ci, branch|shared|main.
         "x-fingerprint-kind": kind,
-        "x-fingerprint-source": source === "own" ? "branch" : "main",
+        "x-fingerprint-source": fingerprintSourceHeader(source),
       });
     }
     throw new HttpError(404, "not_found", "No fingerprint to compare against");

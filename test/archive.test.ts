@@ -6,6 +6,7 @@ import { createApp } from "../src/app.ts";
 import { branchKey } from "../src/crypto.ts";
 import type { FailureLimiter } from "../src/ratelimit.ts";
 import type { SessionClaims } from "../src/session/token.ts";
+import { sharedPoolKey } from "../src/storage/tiers.ts";
 import { TEST_REPO_ID } from "./bindings.ts";
 import { sessionToken } from "./helpers.ts";
 
@@ -161,6 +162,83 @@ describe("archive cache worker", () => {
     const fallback = await jsonCall(pr(branch), "POST", "/v1/archive/resolve", { key: "linux-primary", restoreKeys: ["linux-"] });
     expect(await fallback.json<Record<string, unknown>>()).toMatchObject({ hit: true, exactMatch: false, matchedKey: "linux-main", source: "main", tier: "main" });
     expect(await env.CACHE.head(`${mainPrefix}keys/linux-main`)).not.toBeNull();
+  });
+
+  it("stacked PR resolves archives in [own, base, main] order and serves base blobs only to stacked sessions", async () => {
+    const parent = unique("feature/archive/stack-parent");
+    const child = unique("feature/archive/stack-child");
+    const prefix = unique("stack-store-");
+    const parentKey = `${prefix}parent`;
+    const mainKey = `${prefix}main`;
+    const childKey = `${prefix}child`;
+
+    await saveSingle(main, mainKey, "main-store");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await saveSingle(sandbox(parent), parentKey, "parent-store");
+
+    const stackedChild: Who = { tier: "rama", branch: child, baseBranch: parent, kind: "ci" };
+    const points: AnalyticsEngineDataPoint[] = [];
+    const testEnv = { ...env, METRICS: { writeDataPoint: (point?: AnalyticsEngineDataPoint) => void points.push(point!) } };
+
+    // Prefix restore prefers base over main
+    const resolved = await jsonCall(
+      stackedChild,
+      "POST",
+      "/v1/archive/resolve",
+      { key: `${prefix}miss`, restoreKeys: [prefix] },
+      testEnv,
+    );
+    const hit = await resolved.json<Record<string, unknown>>();
+    expect(hit).toMatchObject({
+      hit: true,
+      exactMatch: false,
+      matchedKey: parentKey,
+      source: "base",
+      tier: "rama",
+    });
+
+    // Stacked session downloads from /v1/archive/blobs/base/:blobId and records AE "hit"
+    const blob = await call(stackedChild, "GET", `/v1/archive/blobs/base/${String(hit.blobId)}`, {}, testEnv);
+    expect(blob.status).toBe(200);
+    expect(await blob.text()).toBe("parent-store");
+    expect((points.at(-1)?.blobs ?? []).slice(3, 6)).toEqual(["archive", "hit", "sandbox"]);
+
+    // Non-stacked session gets 403 on source=base; invalid source gets 400
+    expect((await call(pr(child), "GET", `/v1/archive/blobs/base/${String(hit.blobId)}`)).status).toBe(403);
+    expect((await call(main, "GET", `/v1/archive/blobs/base/${String(hit.blobId)}`)).status).toBe(403);
+    expect((await call(stackedChild, "GET", `/v1/archive/blobs/shared/${String(hit.blobId)}`)).status).toBe(400);
+
+    // Own beats base once child writes its own archive
+    await saveSingle(sandbox(child), childKey, "child-store");
+    const ownHit = await (
+      await jsonCall(stackedChild, "POST", "/v1/archive/resolve", { key: `${prefix}miss`, restoreKeys: [prefix] })
+    ).json<Record<string, unknown>>();
+    expect(ownHit).toMatchObject({ hit: true, matchedKey: childKey, source: "own", tier: "rama" });
+  });
+
+  it("archives stay per-branch even for shared-pool sessions", async () => {
+    const writerBranch = unique("feature/archive/shared-writer");
+    const readerBranch = unique("feature/archive/shared-reader");
+    const key = unique("shared-archive-key");
+    const sharedWriter: Who = { tier: "rama", branch: writerBranch, kind: "sandbox", pool: "shared" };
+    const sharedReader: Who = { tier: "rama", branch: readerBranch, kind: "ci", pool: "shared" };
+    const sameBranchCi: Who = { tier: "rama", branch: writerBranch, kind: "ci", pool: "shared" };
+
+    const saved = await saveSingle(sharedWriter, key, "branch-scoped-archive");
+    expect(
+      await env.CACHE.head(`ramas/${TEST_REPO_ID}/${await branchKey(writerBranch)}/archive/keys/${String(saved.claims.encodedKey)}`),
+    ).not.toBeNull();
+    expect(
+      await env.CACHE.head(`ramas/${TEST_REPO_ID}/${await sharedPoolKey()}/archive/keys/${String(saved.claims.encodedKey)}`),
+    ).toBeNull();
+
+    // Unrelated shared-pool branch does not read it; same branch does
+    expect((await (await jsonCall(sharedReader, "POST", "/v1/archive/resolve", { key })).json<Record<string, unknown>>()).hit).toBe(false);
+    expect(await (await jsonCall(sameBranchCi, "POST", "/v1/archive/resolve", { key })).json<Record<string, unknown>>()).toMatchObject({
+      hit: true,
+      source: "own",
+      tier: "rama",
+    });
   });
 
   it("lookupOnly suppresses the miss metric but an ordinary miss records one", async () => {

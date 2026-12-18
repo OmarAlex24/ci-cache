@@ -44,14 +44,19 @@ export async function signOidc(
     .sign(key);
 }
 
-export function postSession(app: ReturnType<typeof createApp>, authorization?: string, body?: unknown) {
-  const headers: Record<string, string> = {};
+export function postSession(
+  app: ReturnType<typeof createApp>,
+  authorization?: string,
+  body?: unknown,
+  options: { headers?: Record<string, string>; env?: object } = {},
+) {
+  const headers: Record<string, string> = { ...options.headers };
   if (authorization) headers.authorization = authorization;
   if (body !== undefined) headers["content-type"] = "application/json";
   return app.request(
     "/v1/session",
     { method: "POST", headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) },
-    env,
+    options.env ?? env,
   );
 }
 
