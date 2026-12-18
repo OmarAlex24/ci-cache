@@ -45,7 +45,7 @@ fdbaaa7597f9fdb5b6820574956bba8900da3f66f5e3cac9b850eebec9daa676  cache/lib/form
 12ca17e747f0f9848b955032c3c7ab3a5668e50f5f928c79668673a15c91762a  cache/lib/roots.mjs
 dd85c1f56dfea2802eeb3557935d8e6bf7a191d5643a92405484eb215baab77b  cache/lib/transfer.mjs
 6947523353bf7138b50b67bff3d8771d437a366c7f59dc0839a2e86db36a078c  skill/ci-cache/templates/sandbox-install-sccache.sh
-78c85fbd9edf7d0478ab317f7e988b9d8d4ef4941ee86f757992dffb73799ee5  skill/ci-cache/templates/sandbox-install-gocache.sh
+f6f2609c55ac3160261e71887f6694d08cdb52a11d8c3851ee3b102f13f20227  skill/ci-cache/templates/sandbox-install-gocache.sh
 '
 
 fail() {
