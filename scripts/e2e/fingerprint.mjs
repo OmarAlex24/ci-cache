@@ -30,7 +30,19 @@ const checkout = join(work, "repo");
 const home = join(work, "home");
 mkdirSync(checkout);
 mkdirSync(home);
-const base = { PATH: process.env.PATH, HOME: home, SCCACHE_SERVER_PORT: "4998", LANG: "C" };
+// Provide a minimal sccache stub if sccache is not installed on this host so ci-cache-env.sh
+// exports RUSTC_WRAPPER=sccache identically to a Rust sandbox/CI runner.
+let testPath = process.env.PATH ?? "";
+const hasSccache = testPath.split(":").some((dir) => dir && existsSync(join(dir, "sccache")));
+if (!hasSccache) {
+  const stubBin = join(work, "bin");
+  mkdirSync(stubBin);
+  const stub = join(stubBin, "sccache");
+  writeFileSync(stub, '#!/usr/bin/env bash\nif [ "${1:-}" = "--version" ]; then echo "sccache 0.10.0"; fi\nexit 0\n');
+  chmodSync(stub, 0o755);
+  testPath = `${stubBin}:${testPath}`;
+}
+const base = { PATH: testPath, HOME: home, SCCACHE_SERVER_PORT: "4998", LANG: "C" };
 
 /** The sandbox: ci-cache-env.sh with RUSTFLAGS; returns its output and the loaded exports. */
 async function sandbox(rustflags, extraEnv = {}) {
@@ -370,6 +382,73 @@ try {
   });
   const docOkJson = JSON.parse(docStrictOk.stdout);
   check(docStrictOk.code === 0 && docOkJson.ok === true && docOkJson.parity.status === "match" && docOkJson.parity.keys === 0, "ci-cache-check.sh --strict exits 0 when sandbox matches CI");
+
+  // Test ci-cache-check.sh --upload-turbo end-to-end against real wrangler dev Worker!
+  mkdirSync(join(checkout, ".turbo", "runs"), { recursive: true });
+  writeFileSync(
+    join(checkout, ".turbo", "runs", "sandbox-run.json"),
+    JSON.stringify({
+      turboVersion: "2.11.10",
+      envMode: "strict",
+      frameworkInference: true,
+      user: "sandbox-user-strip-me",
+      repoPath: checkout,
+      globalCacheInputs: {
+        files: { "package.json": "deadbeef1234567890" },
+        environmentVariables: { configured: ["NODE_ENV=development", "API_TOKEN=secret-do-not-store"], inferred: [] },
+      },
+      execution: { cached: 0, attempted: 1, startTime: 1000, endTime: 2500 },
+      tasks: [
+        {
+          taskId: "web#build",
+          task: "build",
+          hash: "1234abcd5678ef90",
+          command: "next build --secret",
+          cliArguments: ["--token=abc"],
+          expandedOutputs: [".next/server"],
+          logFile: "apps/web/.turbo/turbo-build.log",
+          dependencies: [],
+          inputs: { "index.tsx": "aaaabbbbccccdddd" },
+          environmentVariables: { configured: ["PUBLIC_SITE=https://example.com", "AUTH_SECRET=topsecret"], inferred: [] },
+          resolvedTaskDefinition: { cache: true },
+          cache: { status: "MISS", local: false, remote: false, timeSaved: 0 },
+          execution: { startTime: 1000, endTime: 2500 },
+        },
+      ],
+    }),
+  );
+  const uploadRun = await run("bash", [CHECK_SCRIPT, checkout, "--json", "--upload-turbo"], {
+    cwd: checkout,
+    env: { ...base, HOME: parityHome },
+  });
+  check(uploadRun.code === 0, `ci-cache-check.sh --upload-turbo exits 0 (stderr: ${uploadRun.stderr})`);
+  const uploadJson = JSON.parse(uploadRun.stdout);
+  check(
+    uploadJson.turboUpload?.status === "uploaded" && uploadJson.turboUpload?.httpStatus === 204 && uploadJson.turboUpload?.tasks === 1,
+    `doctor --upload-turbo reports 204 uploaded (got: ${JSON.stringify(uploadJson.turboUpload)})`,
+  );
+  const fetchedDigestRes = await fetch(`${worker.url}/v1/fingerprint/turbo`, {
+    headers: { authorization: `Bearer ${ciAnsiToken}` },
+  });
+  const fetchedDigestText = await fetchedDigestRes.text();
+  check(
+    fetchedDigestRes.status === 200 &&
+      fetchedDigestRes.headers.get("x-fingerprint-kind") === "sandbox" &&
+      !fetchedDigestText.includes("sandbox-user-strip-me") &&
+      !fetchedDigestText.includes("secret-do-not-store") &&
+      !fetchedDigestText.includes("topsecret") &&
+      !fetchedDigestText.includes("https://example.com") &&
+      !fetchedDigestText.includes("next build"),
+    "CI GET /v1/fingerprint/turbo receives strictly sanitized v: 1 sandbox digest",
+  );
+  const fetchedDigest = JSON.parse(fetchedDigestText);
+  check(
+    fetchedDigest.v === 1 &&
+      fetchedDigest.global.envConfigured.API_TOKEN === "<redacted-set>" &&
+      fetchedDigest.tasks["web#build"].envConfigured.AUTH_SECRET === "<redacted-set>" &&
+      /^[0-9a-f]{16}$/.test(fetchedDigest.tasks["web#build"].envConfigured.PUBLIC_SITE),
+    "digest schema has v=1, <redacted-set> for secret keys, and 16-hex hashes for non-secret values",
+  );
 
   console.log("13. cache-fingerprint.sh never triggers rustup download on missing pin and handles stderr warnings in v()");
   const pinDir = join(work, "rust-pin-test");

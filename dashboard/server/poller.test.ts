@@ -119,4 +119,85 @@ describe("pollOnce", () => {
     assert.match(result.error ?? "", /answered 503: the Worker has no CF_ACCOUNT_ID or CF_API_TOKEN/u);
     assert.match(lastSyncRun(db)?.error ?? "", /and \d+ more/u);
   });
+
+  it("excludes unreachable_main and no_ci branches from overview reuse, protocols and alerts, and clamps per branch", async () => {
+    const db = openDatabase(":memory:");
+    const baseWorker = fakeWorker();
+    const fetchWithOrphans: typeof fetch = async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/v1/stats/branches") {
+        return new Response(
+          JSON.stringify({
+            repoId: Number(url.searchParams.get("repo")),
+            range: url.searchParams.get("range") ?? "7d",
+            generatedAt: new Date().toISOString(),
+            reuseAlertMinWrites: 20,
+            branches: [
+              // Unreachable main & WIP no_ci branches with legacy reuseAlert: true must be ignored!
+              {
+                branch: "main",
+                sandboxWrites: 500,
+                ciReads: 0,
+                ciHits: 0,
+                ciHitsOnSandboxObjects: 0,
+                reuseAlert: true,
+                reuseStatus: "unreachable_main",
+                byProtocol: {
+                  turbo: { sandboxWrites: 500, ciReads: 0, ciHits: 0, ciHitsOnSandboxObjects: 0, reuseAlert: true, reuseStatus: "unreachable_main" },
+                },
+              },
+              {
+                branch: "feat/wip-no-ci",
+                sandboxWrites: 300,
+                ciReads: 0,
+                ciHits: 0,
+                ciHitsOnSandboxObjects: 0,
+                reuseAlert: true,
+                reuseStatus: "no_ci",
+                byProtocol: {
+                  turbo: { sandboxWrites: 300, ciReads: 0, ciHits: 0, ciHitsOnSandboxObjects: 0, reuseAlert: true, reuseStatus: "no_ci" },
+                },
+              },
+              // Real multi-run branch (30 hits on 10 writes -> clamped to 10) + real 0-hit branch (100 writes)
+              {
+                branch: "feat/multi-run",
+                sandboxWrites: 10,
+                ciReads: 30,
+                ciHits: 30,
+                ciHitsOnSandboxObjects: 30,
+                reuseAlert: false,
+                reuseStatus: "low_volume",
+                byProtocol: {
+                  turbo: { sandboxWrites: 10, ciReads: 30, ciHits: 30, ciHitsOnSandboxObjects: 30, reuseAlert: false, reuseStatus: "low_volume" },
+                },
+              },
+              {
+                branch: "feat/zero-reuse",
+                sandboxWrites: 100,
+                ciReads: 100,
+                ciHits: 0,
+                ciHitsOnSandboxObjects: 0,
+                reuseAlert: true,
+                reuseStatus: "alert",
+                byProtocol: {
+                  turbo: { sandboxWrites: 100, ciReads: 100, ciHits: 0, ciHitsOnSandboxObjects: 0, reuseAlert: true, reuseStatus: "alert" },
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return baseWorker.fetch(input, init);
+    };
+    const res = await pollOnce({ db, baseUrl: SECRET_URL, statsKey: SECRET_KEY, fetch: fetchWithOrphans });
+    assert.equal(res.ok, true);
+    const overview = buildOverview(db, "7d", state);
+    // Only feat/zero-reuse alerts (2 repos x 1 branch = 2 alerts; main & feat/wip-no-ci excluded!)
+    assert.equal(overview.alerts.length, 2);
+    assert.ok(overview.alerts.every((a) => a.branch === "feat/zero-reuse"));
+    // Clamped per-branch rate: (10 + 0) / (10 + 100) = 10/110 (not 30/110!)
+    assert.ok(Math.abs((overview.reuse.rate ?? 0) - 10 / 110) < 1e-9);
+    assert.ok(Math.abs((overview.protocols.find((p) => p.protocol === "turbo")?.reuse ?? 0) - 10 / 110) < 1e-9);
+  });
 });

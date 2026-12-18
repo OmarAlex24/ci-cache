@@ -10,6 +10,11 @@ import type { AppEnv } from "./types.ts";
  */
 export type Timer = <T>(name: string, run: () => Promise<T>) => Promise<T>;
 
+/** High-resolution monotonic timestamp in ms (falls back to Date.now()). */
+export function nowMs(): number {
+  return typeof performance !== "undefined" ? performance.now() : Date.now();
+}
+
 export function timer(c: Context<AppEnv>): Timer {
   return (name, run) => wrapTime(c, name, run());
 }

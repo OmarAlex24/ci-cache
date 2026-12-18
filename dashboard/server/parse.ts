@@ -6,6 +6,7 @@
 import {
   KINDS,
   TIERS,
+  type BranchOrphans,
   type BranchProtocolReuse,
   type BranchRow,
   type Counters,
@@ -14,6 +15,7 @@ import {
   type Kind,
   type Protocol,
   type RepoStorage,
+  type ReuseStatus,
   type StorageProtocol,
   type StorageSource,
   type Tier,
@@ -44,7 +46,7 @@ export function emptyCounters(): Counters {
 
 export function parseCounters(value: unknown): Counters {
   if (!isObj(value)) return emptyCounters();
-  return {
+  const base: Counters = {
     hits: num(value.hits),
     hitsFromMain: num(value.hitsFromMain),
     misses: num(value.misses),
@@ -53,6 +55,15 @@ export function parseCounters(value: unknown): Counters {
     bytesWritten: num(value.bytesWritten),
     timeSavedMs: num(value.timeSavedMs),
   };
+  if (value.hitsFromSandbox !== undefined) base.hitsFromSandbox = num(value.hitsFromSandbox);
+  if (value.hitsFromCiBranch !== undefined) base.hitsFromCiBranch = num(value.hitsFromCiBranch);
+  if (value.bytesReadFromSandbox !== undefined) base.bytesReadFromSandbox = num(value.bytesReadFromSandbox);
+  if (value.bytesReadFromMain !== undefined) base.bytesReadFromMain = num(value.bytesReadFromMain);
+  if (value.bytesReadFromCiBranch !== undefined) base.bytesReadFromCiBranch = num(value.bytesReadFromCiBranch);
+  if (value.timeSavedFromSandboxMs !== undefined) base.timeSavedFromSandboxMs = num(value.timeSavedFromSandboxMs);
+  if (value.timeSavedFromMainMs !== undefined) base.timeSavedFromMainMs = num(value.timeSavedFromMainMs);
+  if (value.timeSavedFromCiBranchMs !== undefined) base.timeSavedFromCiBranchMs = num(value.timeSavedFromCiBranchMs);
+  return base;
 }
 
 /** Entries of an object keyed by protocol name, ignoring keys that can't be one. */
@@ -148,28 +159,60 @@ export function parseFingerprintDiff(value: unknown): FingerprintDiffEntry[] | n
   return parsed.filter((e): e is FingerprintDiffEntry => e !== null);
 }
 
+const REUSE_STATUSES: readonly ReuseStatus[] = [
+  "unreachable_main",
+  "no_ci",
+  "ci_only",
+  "low_volume",
+  "alert",
+  "partial",
+  "ok",
+];
+
+function parseReuseStatus(value: unknown): ReuseStatus | undefined {
+  return REUSE_STATUSES.find((status) => status === value);
+}
+
+function parseBranchProtocolFields(o: Obj): BranchProtocolReuse {
+  const row: BranchProtocolReuse = {
+    sandboxWrites: num(o.sandboxWrites),
+    ciReads: num(o.ciReads),
+    ciHits: num(o.ciHits),
+    ciHitsOnSandboxObjects: num(o.ciHitsOnSandboxObjects),
+    reuseAlert: o.reuseAlert === true,
+  };
+  if (o.sandboxWriteBytes !== undefined) row.sandboxWriteBytes = num(o.sandboxWriteBytes);
+  if (o.ciMisses !== undefined) row.ciMisses = num(o.ciMisses);
+  if (o.ciHitsFromMain !== undefined) row.ciHitsFromMain = num(o.ciHitsFromMain);
+  if (o.ciHitsFromCiBranch !== undefined) row.ciHitsFromCiBranch = num(o.ciHitsFromCiBranch);
+  if (o.ciTimeSavedMs !== undefined) row.ciTimeSavedMs = num(o.ciTimeSavedMs);
+  if (o.ciTimeSavedFromSandboxMs !== undefined) row.ciTimeSavedFromSandboxMs = num(o.ciTimeSavedFromSandboxMs);
+  if (o.partialReuseAlert !== undefined) row.partialReuseAlert = o.partialReuseAlert === true;
+  const status = parseReuseStatus(o.reuseStatus);
+  if (status !== undefined) row.reuseStatus = status;
+  return row;
+}
+
 function parseBranchProtocols(value: unknown): Record<Protocol, BranchProtocolReuse> | null {
   const entries = protocolEntries(value);
   if (entries.length === 0) return null;
-  return Object.fromEntries(
-    entries.map(([p, v]) => {
-      const o = isObj(v) ? v : {};
-      return [
-        p,
-        {
-          sandboxWrites: num(o.sandboxWrites),
-          ciReads: num(o.ciReads),
-          ciHits: num(o.ciHits),
-          ciHitsOnSandboxObjects: num(o.ciHitsOnSandboxObjects),
-          reuseAlert: o.reuseAlert === true,
-        },
-      ];
-    }),
-  );
+  return Object.fromEntries(entries.map(([p, v]) => [p, parseBranchProtocolFields(isObj(v) ? v : {})]));
+}
+
+function parseOrphans(value: unknown): BranchOrphans | null {
+  if (!isObj(value)) return null;
+  return {
+    mainBranchWrites: num(value.mainBranchWrites),
+    mainBranchBytes: num(value.mainBranchBytes),
+    noCiBranches: num(value.noCiBranches),
+    noCiWrites: num(value.noCiWrites),
+    noCiBytes: num(value.noCiBytes),
+  };
 }
 
 export interface NormalizedBranches {
   reuseAlertMinWrites: number | null;
+  orphans: BranchOrphans | null;
   branches: BranchRow[];
 }
 
@@ -183,17 +226,14 @@ export function parseBranches(body: unknown): NormalizedBranches {
     if (!branch) continue;
     branches.push({
       branch,
-      sandboxWrites: num(item.sandboxWrites),
-      ciReads: num(item.ciReads),
-      ciHits: num(item.ciHits),
-      ciHitsOnSandboxObjects: num(item.ciHitsOnSandboxObjects),
-      reuseAlert: item.reuseAlert === true,
+      ...parseBranchProtocolFields(item),
       byProtocol: parseBranchProtocols(item.byProtocol),
       fingerprintDiff: parseFingerprintDiff(item.fingerprintDiff),
     });
   }
   return {
     reuseAlertMinWrites: typeof root.reuseAlertMinWrites === "number" ? root.reuseAlertMinWrites : null,
+    orphans: parseOrphans(root.orphans),
     branches,
   };
 }

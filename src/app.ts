@@ -12,6 +12,7 @@ import { limiterFromEnv, limiterMiddleware, type LimiterFactory } from "./rateli
 import { sessionRoutes } from "./session/routes.ts";
 import { analyticsFromEnv, type AnalyticsClient } from "./stats/analytics.ts";
 import { statsRoutes } from "./stats/routes.ts";
+import { nowMs } from "./timing.ts";
 import { turboRoutes } from "./turbo/routes.ts";
 import type { AppEnv } from "./types.ts";
 
@@ -33,12 +34,13 @@ export function createApp(deps: AppDeps) {
   // when a losing concurrent fallback R2 promise settles after the response is returned.
   app.use(timing({ totalDescription: "", autoEnd: false }));
   app.use(async (c, next) => {
+    c.set("reqStartMs", nowMs());
     try {
       await next();
     } finally {
       const metric = c.get("metric");
       if (metric) {
-        const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+        const now = nowMs();
         for (const [key, active] of metric.timers) {
           if (key === "total") continue;
           setMetric(c, key, Math.max(0, now - active.start), active.description);

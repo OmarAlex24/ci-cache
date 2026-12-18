@@ -214,6 +214,60 @@ export async function counterpartFingerprints(session: SessionClaims): Promise<F
   ];
 }
 
+async function branchTurboFingerprintKey(repoId: number, branch: string, kind: SessionKind): Promise<string> {
+  return `ramas/${repoId}/${await cachedBranchKey(branch)}/fingerprint/turbo-${kind}`;
+}
+
+export async function sharedTurboFingerprintKey(repoId: number, kind: SessionKind): Promise<string> {
+  return `ramas/${repoId}/${await sharedPoolKey()}/fingerprint/turbo-${kind}`;
+}
+
+const mainTurboFingerprintKey = (repoId: number) => `main/${repoId}/fingerprint/turbo-ci`;
+
+/** Where the session writes its sanitized Turbo run digest; null on main-ro. */
+export async function ownTurboFingerprintKey(session: SessionClaims): Promise<string | null> {
+  switch (session.tier) {
+    case "main":
+      return mainTurboFingerprintKey(session.repoId);
+    case "main-ro":
+      return null;
+    case "rama":
+      return branchTurboFingerprintKey(session.repoId, session.branch, session.kind);
+  }
+}
+
+/** All keys written on `PUT /v1/fingerprint/turbo` (empty on `main-ro`). */
+export async function ownTurboFingerprintKeys(session: SessionClaims): Promise<string[]> {
+  const primary = await ownTurboFingerprintKey(session);
+  if (primary === null) return [];
+  if (session.tier === "rama" && session.kind === "sandbox" && session.pool === "shared") {
+    return [primary, await sharedTurboFingerprintKey(session.repoId, "sandbox")];
+  }
+  return [primary];
+}
+
+/** Counterpart sanitized Turbo run digests to compare against, in priority order. */
+export async function counterpartTurboFingerprints(session: SessionClaims): Promise<FingerprintLocation[]> {
+  if (session.tier !== "rama") return [];
+  if (session.kind === "ci") {
+    const locations: FingerprintLocation[] = [
+      { key: await branchTurboFingerprintKey(session.repoId, session.branch, "sandbox"), kind: "sandbox", source: "own" },
+    ];
+    if (session.pool === "shared") {
+      locations.push({
+        key: await sharedTurboFingerprintKey(session.repoId, "sandbox"),
+        kind: "sandbox",
+        source: "shared",
+      });
+    }
+    return locations;
+  }
+  return [
+    { key: await branchTurboFingerprintKey(session.repoId, session.branch, "ci"), kind: "ci", source: "own" },
+    { key: mainTurboFingerprintKey(session.repoId), kind: "ci", source: "main" },
+  ];
+}
+
 export type ReadResult = "hit" | "hit-main" | "miss";
 
 /** Result for metrics: `hit-main` = a branch hit thanks to main/. */

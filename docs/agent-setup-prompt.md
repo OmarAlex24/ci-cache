@@ -26,12 +26,17 @@ First audit, without changing code:
 3. Check total GitHub Actions cache usage with gh cache list and call out pressure near
    the 10 GB eviction limit.
 4. Identify exact cache-key inputs that must match CI and sandboxes: checkout path,
-   toolchain version, feature flags, RUSTFLAGS/GOFLAGS/CGO variables, package-manager
-   versions and lockfile hashes.
+   Node version (`.nvmrc`/`.node-version`/`engines.node`), package-manager version,
+   Rust/Go toolchain versions, feature flags, RUSTFLAGS/GOFLAGS/CGO variables,
+   turbo.json (`globalEnv`/`env` traps like `CI`/`NODE_ENV`, `envMode`, `frameworkInference`,
+   `cache: false`, `.turbo` in `.gitignore`), and lockfile hashes.
 
 Then wire CI:
 1. Give cache-consuming jobs `permissions: contents: read` and `id-token: write`.
-2. Immediately after actions/checkout, add:
+2. Run toolchain setup (`pnpm/action-setup`, `actions/setup-node`, `actions/setup-go`,
+   and any Rust toolchain rename) BEFORE `ci-cache/setup@v1` so the setup-time
+   fingerprint sees the job's real toolchains (while keeping `Swatinem/rust-cache`
+   AFTER `ci-cache/setup@v1`). Then add:
    - id: cache
      continue-on-error: true
      uses: OmarAlex24/ci-cache/setup@v1
@@ -43,7 +48,9 @@ Then wire CI:
    same absolute path. For Go repos, enable/setup ci-cache-go through the setup action's
    `gocache` input rather than writing a custom GOCACHEPROG.
 3. Turbo/TsJs: remove Vercel TURBO_TOKEN/TURBO_TEAM configuration and let setup export
-   TURBO_API/TURBO_TOKEN/TURBO_TEAM. Do not print TURBO_API or the token.
+   TURBO_API/TURBO_TOKEN/TURBO_TEAM. Pin Node major (`.nvmrc` or `.node-version`), ensure
+   `.turbo` is in `.gitignore`, avoid hashing `CI` or using `envMode: loose`, and do not
+   print TURBO_API or the token.
 4. Rust: move Swatinem/rust-cache after ci-cache/setup if it stays, set
    `cache-targets: false`, give it a fresh prefix-key, keep it to cargo sources only, and
    let ci-cache handle compiled objects through sccache. Pin the toolchain so CI and the
@@ -75,12 +82,18 @@ If Boat/T3 Code sandboxes are used:
    project config is present. Do not remove existing bashEnv entries. If `bashEnv` must be
    set explicitly, it is only the absolute path `/home/user/.ci-cache/ci-cache-hook.sh`:
    never `BASH_ENV=...`, never `$HOME/...` and never a relative path.
-4. In the repository's agent guide, document the fallback:
-   `bash ~/.ci-cache/ci-cache-env.sh && source ~/.ci-cache.env` on the PR branch, and
-   `source ~/.ci-cache.env` in shells that build when BASH_ENV is unavailable.
-5. Preserve parity: same checkout path, same Rust toolchain/flags, same Go version/GOFLAGS,
-   same package-manager version. Use the setup step's fingerprint warnings as the source
-   of truth.
+4. In the repository's agent guide, document:
+   - `bash ~/.ci-cache/ci-cache-env.sh && source ~/.ci-cache.env` on the PR branch
+     (each checkout/worktree isolates its own env file under `~/.ci-cache/envs/`),
+     and `source ~/.ci-cache.env` in shells that build when BASH_ENV is unavailable;
+   - running `bash ~/.ci-cache/ci-cache-check.sh` (doctor) to verify session health,
+     repo lint, and live sandbox-vs-CI fingerprint parity, plus `--upload-turbo` after
+     Turbo builds to enable cross-side miss attribution in CI's report step;
+   - on `main`/`master`, sandboxes automatically negotiate read-only `main-ro` so they
+     don't write orphan branch objects.
+5. Preserve parity: same checkout path, same Node/pnpm majors, same Rust toolchain/flags,
+   same Go version/GOFLAGS (`-trimpath`). Use the setup step's fingerprint warnings and
+   `ci-cache-check.sh` as the source of truth.
 
 Verification required before you finish:
 1. Explain exactly what the first cold main run does and do not treat it as a regression.

@@ -2,29 +2,32 @@
 # ci-cache doctor: diagnoses sandbox session health, static repo cache hygiene, and live
 # sandbox-vs-CI fingerprint parity.
 #
-#   bash ~/.ci-cache/ci-cache-check.sh [repo-dir] [--json] [--strict]
+#   bash ~/.ci-cache/ci-cache-check.sh [repo-dir] [--json] [--strict] [--upload-turbo]
 #
 # Options:
-#   repo-dir   checkout to inspect (default: current directory)
-#   --json     emit machine-readable JSON to stdout
-#   --strict   exit 1 on any unhealthy session or KEY fingerprint mismatch
-#   -h, --help print this help
+#   repo-dir        checkout to inspect (default: current directory)
+#   --json          emit machine-readable JSON to stdout
+#   --strict        exit 1 on any unhealthy session or KEY fingerprint mismatch
+#   --upload-turbo  build & upload a sanitized v: 1 Turbo run digest from .turbo/runs/*.json
+#   -h, --help      print this help
 #
 # Never prints Worker URLs, sandbox keys (sk_), stats keys (rk_), session tokens, or secrets.
 set -euo pipefail
 
 usage() {
-  sed -n '2,13s/^# \{0,1\}//p' "${BASH_SOURCE[0]}" >&2
+  sed -n '2,14s/^# \{0,1\}//p' "${BASH_SOURCE[0]}" >&2
   exit 2
 }
 
 repo_arg=""
 json_mode=0
 strict_mode=0
+upload_turbo=0
 while (($#)); do
   case $1 in
     --json) json_mode=1; shift ;;
     --strict) strict_mode=1; shift ;;
+    --upload-turbo) upload_turbo=1; shift ;;
     -h | --help) usage ;;
     -*) echo "ci-cache-check: unknown option: $1" >&2; usage ;;
     *)
@@ -488,6 +491,368 @@ if [[ -n $sess_url && -n $sess_token && -r $fp_script && -r $diff_script ]]; the
   esac
 fi
 
+# --- 4. Optional sanitized Turbo digest upload (--upload-turbo) ---------------------
+turbo_upload_status="skipped"
+turbo_upload_tasks=0
+turbo_upload_http=0
+turbo_upload_note=""
+
+build_sanitized_turbo_digest() { # <repo_dir> <out_file> <json files...>
+  local repo_dir=$1 out_file=$2
+  shift 2
+  local scm_sha=""
+  if command -v git >/dev/null 2>&1 && git -C "$repo_dir" rev-parse --verify -q HEAD >/dev/null 2>&1; then
+    scm_sha=$(git -C "$repo_dir" rev-parse HEAD 2>/dev/null || true)
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$scm_sha" "$out_file" "$@" <<'PY'
+import hashlib, json, re, sys
+
+git_sha = sys.argv[1] or None
+out_file = sys.argv[2]
+files = sys.argv[3:]
+
+SECRET_RE = re.compile(r"token|key|secret|passw|credential|auth|cookie|private|dsn", re.I)
+HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
+
+def sha16(s):
+    return hashlib.sha256(s.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+def short_hash(v):
+    if not isinstance(v, str) or v == "":
+        return ""
+    if HEX_RE.match(v):
+        return v[:16].lower()
+    return sha16(v)
+
+def sanitize_env(items):
+    out = {}
+    if not isinstance(items, list):
+        return out
+    for raw in items:
+        if not isinstance(raw, str) or "=" not in raw:
+            continue
+        name, val = raw.split("=", 1)
+        if not name:
+            continue
+        if SECRET_RE.search(name):
+            out[name] = "<redacted-set>" if val != "" else ""
+        else:
+            out[name] = sha16(val) if val != "" else ""
+    return dict(sorted(out.items()))
+
+def dur(e):
+    d = int((e or {}).get("endTime") or 0) - int((e or {}).get("startTime") or 0)
+    return d if d > 0 else 0
+
+runs = []
+for f in files:
+    try:
+        with open(f, encoding="utf-8") as fp:
+            runs.append(json.load(fp))
+    except Exception:
+        continue
+runs.sort(key=lambda r: int((r.get("execution") or {}).get("startTime") or 0))
+if not runs:
+    sys.exit(1)
+
+latest = runs[-1]
+gci = latest.get("globalCacheInputs") or {}
+genv = gci.get("environmentVariables") or {}
+gfiles_raw = gci.get("files") if isinstance(gci.get("files"), dict) else {}
+gfiles = {str(k): short_hash(str(v)) for k, v in sorted(gfiles_raw.items()) if isinstance(k, str)}
+global_env_cfg = sanitize_env(genv.get("configured"))
+global_env_inf = sanitize_env(genv.get("inferred"))
+raw_global_hash = latest.get("globalHash") or gci.get("globalHash") or ""
+if raw_global_hash:
+    global_hash = short_hash(str(raw_global_hash))
+else:
+    canon = json.dumps({
+        "ext": short_hash(gci.get("hashOfExternalDependencies") or ""),
+        "int": short_hash(gci.get("hashOfInternalDependencies") or ""),
+        "files": gfiles,
+        "cfg": global_env_cfg,
+        "inf": global_env_inf,
+    }, sort_keys=True, separators=(",", ":"))
+    global_hash = sha16(canon)
+
+scm_from_run = None
+scm_obj = latest.get("scmState") or latest.get("scm")
+if isinstance(scm_obj, dict) and isinstance(scm_obj.get("sha"), str) and scm_obj.get("sha"):
+    scm_from_run = scm_obj["sha"][:40]
+
+tasks = {}
+for run in runs:
+    for t in (run.get("tasks") or []):
+        if not isinstance(t, dict):
+            continue
+        tid = t.get("taskId")
+        if not isinstance(tid, str) or not tid:
+            continue
+        cache = t.get("cache") or {}
+        status = cache.get("status")
+        if status not in ("HIT", "MISS"):
+            status = "UNKNOWN"
+        source = None
+        if status == "HIT":
+            if cache.get("source") == "REMOTE" or (cache.get("remote") is True and cache.get("local") is not True):
+                source = "REMOTE"
+            else:
+                source = "LOCAL"
+        rtd = t.get("resolvedTaskDefinition") or {}
+        cacheable = rtd.get("cache") is not False
+        inputs = t.get("inputs") if isinstance(t.get("inputs"), dict) else {}
+        inputs_hash = sha16("\n".join(f"{k}={inputs[k]}" for k in sorted(inputs.keys()))) if inputs else ""
+        tenv = t.get("environmentVariables") or {}
+        deps = sorted({str(d) for d in (t.get("dependencies") or []) if isinstance(d, str) and d})
+        tasks[tid] = {
+            "hash": str(t.get("hash") or "")[:32],
+            "status": status,
+            "source": source,
+            "cacheable": cacheable,
+            "durationMs": dur(t.get("execution")),
+            "hashOfExternalDependencies": short_hash(t.get("hashOfExternalDependencies") or ""),
+            "inputsHash": inputs_hash,
+            "inputsCount": len(inputs),
+            "dependencies": deps,
+            "framework": str(t.get("framework") or "")[:64],
+            "envConfigured": sanitize_env(tenv.get("configured")),
+            "envInferred": sanitize_env(tenv.get("inferred")),
+        }
+
+digest = {
+    "v": 1,
+    "turboVersion": str(latest.get("turboVersion") or "")[:32],
+    "envMode": str(latest.get("envMode") or "")[:16],
+    "frameworkInference": latest.get("frameworkInference") if isinstance(latest.get("frameworkInference"), bool) else None,
+    "scmSha": scm_from_run or git_sha,
+    "global": {
+        "hash": global_hash,
+        "hashOfExternalDependencies": short_hash(gci.get("hashOfExternalDependencies") or ""),
+        "hashOfInternalDependencies": short_hash(gci.get("hashOfInternalDependencies") or ""),
+        "files": gfiles,
+        "envConfigured": global_env_cfg,
+        "envInferred": global_env_inf,
+    },
+    "tasks": dict(sorted(tasks.items())),
+}
+
+def encode(obj):
+    return json.dumps(obj, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+
+payload = encode(digest)
+MAX_BYTES = 60 * 1024
+if len(payload) > MAX_BYTES and len(digest["global"]["files"]) > 64:
+    digest["global"]["files"] = dict(list(digest["global"]["files"].items())[:64])
+    payload = encode(digest)
+if len(payload) > MAX_BYTES:
+    ordered = sorted(digest["tasks"].items(), key=lambda kv: (-kv[1]["durationMs"], kv[0]))
+    kept = {}
+    for tid, info in ordered:
+        kept[tid] = info
+        digest["tasks"] = kept
+        if len(encode(digest)) > MAX_BYTES:
+            del kept[tid]
+            break
+    digest["tasks"] = dict(sorted(kept.items()))
+    payload = encode(digest)
+
+with open(out_file, "wb") as fp:
+    fp.write(payload)
+print(len(digest["tasks"]))
+PY
+  elif command -v node >/dev/null 2>&1; then
+    node - "$scm_sha" "$out_file" "$@" <<'JS'
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+
+const gitSha = process.argv[2] || null;
+const outFile = process.argv[3];
+const files = process.argv.slice(4);
+const SECRET_RE = /token|key|secret|passw|credential|auth|cookie|private|dsn/i;
+const HEX_RE = /^[0-9a-fA-F]+$/;
+
+const sha16 = (s) => crypto.createHash("sha256").update(String(s)).digest("hex").slice(0, 16);
+const shortHash = (v) => (typeof v !== "string" || v === "" ? "" : HEX_RE.test(v) ? v.slice(0, 16).toLowerCase() : sha16(v));
+const sanitizeEnv = (items) => {
+  const out = {};
+  if (!Array.isArray(items)) return out;
+  for (const raw of items) {
+    if (typeof raw !== "string") continue;
+    const eq = raw.indexOf("=");
+    if (eq <= 0) continue;
+    const name = raw.slice(0, eq);
+    const val = raw.slice(eq + 1);
+    out[name] = SECRET_RE.test(name) ? (val !== "" ? "<redacted-set>" : "") : (val !== "" ? sha16(val) : "");
+  }
+  return Object.fromEntries(Object.keys(out).sort().map((k) => [k, out[k]]));
+};
+const dur = (e) => {
+  const d = Number(e?.endTime || 0) - Number(e?.startTime || 0);
+  return d > 0 ? d : 0;
+};
+
+const runs = [];
+for (const f of files) {
+  try { runs.push(JSON.parse(fs.readFileSync(f, "utf8"))); } catch {}
+}
+runs.sort((a, b) => Number(a?.execution?.startTime || 0) - Number(b?.execution?.startTime || 0));
+if (runs.length === 0) process.exit(1);
+
+const latest = runs[runs.length - 1];
+const gci = latest.globalCacheInputs || {};
+const genv = gci.environmentVariables || {};
+const gfilesRaw = gci.files && typeof gci.files === "object" ? gci.files : {};
+const gfiles = Object.fromEntries(Object.keys(gfilesRaw).sort().map((k) => [k, shortHash(String(gfilesRaw[k]))]));
+const globalEnvCfg = sanitizeEnv(genv.configured);
+const globalEnvInf = sanitizeEnv(genv.inferred);
+const rawGlobalHash = latest.globalHash || gci.globalHash || "";
+const globalHash = rawGlobalHash
+  ? shortHash(String(rawGlobalHash))
+  : sha16(JSON.stringify({
+      ext: shortHash(gci.hashOfExternalDependencies || ""),
+      int: shortHash(gci.hashOfInternalDependencies || ""),
+      files: gfiles,
+      cfg: globalEnvCfg,
+      inf: globalEnvInf,
+    }));
+
+const scmObj = latest.scmState || latest.scm;
+const scmFromRun = scmObj && typeof scmObj.sha === "string" && scmObj.sha ? scmObj.sha.slice(0, 40) : null;
+
+const tasks = {};
+for (const run of runs) {
+  for (const t of run.tasks || []) {
+    if (!t || typeof t !== "object" || typeof t.taskId !== "string" || !t.taskId) continue;
+    const cache = t.cache || {};
+    const status = cache.status === "HIT" || cache.status === "MISS" ? cache.status : "UNKNOWN";
+    let source = null;
+    if (status === "HIT") {
+      source = cache.source === "REMOTE" || (cache.remote === true && cache.local !== true) ? "REMOTE" : "LOCAL";
+    }
+    const cacheable = t.resolvedTaskDefinition?.cache !== false;
+    const inputs = t.inputs && typeof t.inputs === "object" ? t.inputs : {};
+    const inputKeys = Object.keys(inputs).sort();
+    const inputsHash = inputKeys.length > 0 ? sha16(inputKeys.map((k) => `${k}=${inputs[k]}`).join("\n")) : "";
+    const tenv = t.environmentVariables || {};
+    const deps = [...new Set((t.dependencies || []).filter((d) => typeof d === "string" && d))].sort();
+    tasks[t.taskId] = {
+      hash: String(t.hash || "").slice(0, 32),
+      status,
+      source,
+      cacheable,
+      durationMs: dur(t.execution),
+      hashOfExternalDependencies: shortHash(t.hashOfExternalDependencies || ""),
+      inputsHash,
+      inputsCount: inputKeys.length,
+      dependencies: deps,
+      framework: String(t.framework || "").slice(0, 64),
+      envConfigured: sanitizeEnv(tenv.configured),
+      envInferred: sanitizeEnv(tenv.inferred),
+    };
+  }
+}
+
+const digest = {
+  v: 1,
+  turboVersion: String(latest.turboVersion || "").slice(0, 32),
+  envMode: String(latest.envMode || "").slice(0, 16),
+  frameworkInference: typeof latest.frameworkInference === "boolean" ? latest.frameworkInference : null,
+  scmSha: scmFromRun || gitSha,
+  global: {
+    hash: globalHash,
+    hashOfExternalDependencies: shortHash(gci.hashOfExternalDependencies || ""),
+    hashOfInternalDependencies: shortHash(gci.hashOfInternalDependencies || ""),
+    files: gfiles,
+    envConfigured: globalEnvCfg,
+    envInferred: globalEnvInf,
+  },
+  tasks: Object.fromEntries(Object.keys(tasks).sort().map((k) => [k, tasks[k]])),
+};
+
+const MAX_BYTES = 60 * 1024;
+let payload = Buffer.from(JSON.stringify(digest), "utf8");
+if (payload.byteLength > MAX_BYTES && Object.keys(digest.global.files).length > 64) {
+  digest.global.files = Object.fromEntries(Object.entries(digest.global.files).slice(0, 64));
+  payload = Buffer.from(JSON.stringify(digest), "utf8");
+}
+if (payload.byteLength > MAX_BYTES) {
+  const ordered = Object.entries(digest.tasks).sort((a, b) => (b[1].durationMs - a[1].durationMs) || a[0].localeCompare(b[0]));
+  const kept = {};
+  for (const [tid, info] of ordered) {
+    kept[tid] = info;
+    digest.tasks = kept;
+    if (Buffer.byteLength(JSON.stringify(digest), "utf8") > MAX_BYTES) {
+      delete kept[tid];
+      break;
+    }
+  }
+  digest.tasks = Object.fromEntries(Object.keys(kept).sort().map((k) => [k, kept[k]]));
+  payload = Buffer.from(JSON.stringify(digest), "utf8");
+}
+fs.writeFileSync(outFile, payload);
+console.log(Object.keys(digest.tasks).length);
+JS
+  else
+    return 1
+  fi
+}
+
+if ((upload_turbo)); then
+  if [[ -z $sess_url || -z $sess_token ]]; then
+    turbo_upload_status="error"
+    turbo_upload_note="no active session URL/token"
+  else
+    turbo_run_files=()
+    while IFS= read -r tf; do
+      [[ -n $tf ]] && turbo_run_files+=("$tf")
+    done < <(
+      find "$dir_abs" -maxdepth 4 \
+        \( -path '*/node_modules' -o -path '*/.git' -o -path '*/target' \) -prune \
+        -o -path '*/.turbo/runs/*.json' -type f -print 2>/dev/null | sort
+    )
+    if ((${#turbo_run_files[@]} == 0)); then
+      turbo_upload_status="none"
+      turbo_upload_note="no .turbo/runs/*.json summaries found (run turbo with --summarize or TURBO_RUN_SUMMARY=true)"
+    else
+      digest_out="$work/turbo-digest.json"
+      if task_count=$(build_sanitized_turbo_digest "$dir_abs" "$digest_out" "${turbo_run_files[@]}" 2>/dev/null) && [[ -s $digest_out ]]; then
+        [[ $task_count =~ ^[0-9]+$ ]] && turbo_upload_tasks=$task_count
+        # Refuse to upload if any credential or Worker URL appears anywhere in the payload.
+        cred_leak=0
+        if grep -qF -- "$sess_token" "$digest_out" 2>/dev/null ||
+           grep -qF -- "$sess_url" "$digest_out" 2>/dev/null ||
+           grep -qE '(sk|rk)_[A-Za-z0-9_-]+' "$digest_out" 2>/dev/null; then
+          cred_leak=1
+        fi
+        if [[ -n ${CI_CACHE_SANDBOX_KEY:-} ]] && grep -qF -- "$CI_CACHE_SANDBOX_KEY" "$digest_out" 2>/dev/null; then
+          cred_leak=1
+        fi
+        if ((cred_leak)); then
+          turbo_upload_status="refused"
+          turbo_upload_note="refused to upload turbo digest: credential detected in payload"
+        else
+          tu_code=$(printf 'Authorization: Bearer %s\n' "$sess_token" |
+            curl -sS --connect-timeout 5 --max-time 8 -X PUT \
+              -H @- -H 'content-type: application/json; charset=utf-8' --data-binary "@$digest_out" \
+              -o /dev/null -w '%{http_code}' "$sess_url/v1/fingerprint/turbo" 2>/dev/null) || tu_code=000
+          [[ $tu_code =~ ^[0-9]+$ ]] || tu_code=000
+          turbo_upload_http=$tu_code
+          if [[ $tu_code == 204 ]]; then
+            turbo_upload_status="uploaded"
+          else
+            turbo_upload_status="error"
+            turbo_upload_note="PUT /v1/fingerprint/turbo returned HTTP $tu_code"
+          fi
+        fi
+      else
+        turbo_upload_status="error"
+        turbo_upload_note="could not parse .turbo/runs/*.json summaries"
+      fi
+    fi
+  fi
+fi
+
 overall_ok=1
 if ((session_ok == 0 || parity_keys > 0)); then
   overall_ok=0
@@ -548,7 +913,17 @@ if ((json_mode)); then
   done
   if ((${#diff_items[@]} > 0)); then printf '\n    '; fi
   printf ']\n'
-  printf '  }\n'
+  if ((upload_turbo)); then
+    printf '  },\n'
+    printf '  "turboUpload": {\n'
+    printf '    "status": %s,\n' "$(json_escape "$turbo_upload_status")"
+    printf '    "tasks": %d,\n' "$turbo_upload_tasks"
+    printf '    "httpStatus": %d,\n' "$turbo_upload_http"
+    printf '    "note": %s\n' "$( [[ -n $turbo_upload_note ]] && json_escape "$(sanitize "$turbo_upload_note")" || echo null )"
+    printf '  }\n'
+  else
+    printf '  }\n'
+  fi
   printf '}\n'
 else
   echo "== Session"
@@ -633,6 +1008,16 @@ else
         echo "  - $h"
       fi
     done
+  fi
+
+  if ((upload_turbo)); then
+    echo
+    echo "== Turbo Digest Upload"
+    echo "status:         $turbo_upload_status${turbo_upload_http:+ (HTTP $turbo_upload_http)}"
+    echo "tasks:          $turbo_upload_tasks"
+    if [[ -n $turbo_upload_note ]]; then
+      echo "note:           $(sanitize "$turbo_upload_note")"
+    fi
   fi
 fi
 

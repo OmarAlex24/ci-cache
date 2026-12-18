@@ -173,9 +173,21 @@ describe("Go cache endpoint", () => {
     await call(pr("feature/go-metrics"), "HEAD", id, {}, testEnv);
     const repoId = String(TEST_REPO_ID);
     expect(points).toEqual([
-      { indexes: [repoId], blobs: [repoId, "rama", "sandbox", "go", "write", "sandbox", "feature/go-metrics", "acme/widgets"], doubles: [4, 0] },
-      { indexes: [repoId], blobs: [repoId, "rama", "ci", "go", "hit", "sandbox", "feature/go-metrics", "acme/widgets"], doubles: [4, 0] },
-      { indexes: [repoId], blobs: [repoId, "rama", "ci", "go", "miss", "", "feature/go-metrics", "acme/widgets"], doubles: [0, 0] },
+      {
+        indexes: [repoId],
+        blobs: [repoId, "rama", "sandbox", "go", "write", "sandbox", "feature/go-metrics", "acme/widgets", "", ""],
+        doubles: [4, 0, expect.any(Number), expect.any(Number), 4],
+      },
+      {
+        indexes: [repoId],
+        blobs: [repoId, "rama", "ci", "go", "hit", "sandbox", "feature/go-metrics", "acme/widgets", "", ""],
+        doubles: [4, 0, expect.any(Number), expect.any(Number), 4],
+      },
+      {
+        indexes: [repoId],
+        blobs: [repoId, "rama", "ci", "go", "miss", "", "feature/go-metrics", "acme/widgets", "", ""],
+        doubles: [0, 0, expect.any(Number), expect.any(Number), 0],
+      },
     ]);
   });
 

@@ -117,6 +117,47 @@ describe("server-side fingerprint diff", () => {
     expect(plain.branches[0]).not.toHaveProperty("fingerprintDiff");
     expect((await diffApp.request(`/v1/stats/branches?repo=${TEST_REPO_ID}&includeDiff=yes`, auth(), env)).status).toBe(400);
   });
+
+  it("includeDiff prioritizes reuseAlert then partialReuseAlert (max 10) and skips unreachable_main / no_ci", async () => {
+    const rows: Record<string, unknown>[] = [
+      // Huge dead writes on main and 12 no_ci branches must NOT steal diff slots
+      { branch: "main", kind: "sandbox", protocol: "sccache", result: "write", writer_kind: "sandbox", requests: 1000, bytes: 100000 },
+      ...Array.from({ length: 12 }, (_, i) => ({
+        branch: `wip/no-ci-${i}`,
+        kind: "sandbox",
+        protocol: "sccache",
+        result: "write",
+        writer_kind: "sandbox",
+        requests: 500,
+        bytes: 50000,
+      })),
+      // 1 full alert branch + 1 partial alert branch with smaller write counts
+      { branch: "feature/full-alert", kind: "sandbox", protocol: "sccache", result: "write", writer_kind: "sandbox", requests: 10, bytes: 1000 },
+      { branch: "feature/full-alert", kind: "ci", protocol: "sccache", result: "miss", writer_kind: "", requests: 10, bytes: 0 },
+      { branch: "feature/partial-alert", kind: "sandbox", protocol: "sccache", result: "write", writer_kind: "sandbox", requests: 10, bytes: 1000 },
+      { branch: "feature/partial-alert", kind: "ci", protocol: "sccache", result: "hit", writer_kind: "sandbox", requests: 2, bytes: 200 },
+      { branch: "feature/partial-alert", kind: "ci", protocol: "sccache", result: "miss", writer_kind: "", requests: 8, bytes: 0 },
+    ];
+    const analytics: AnalyticsClient = { query: async () => rows };
+    const diffApp = createApp({ jwks: createLocalJWKSet({ keys: [] }), analytics: () => analytics });
+    await env.CACHE.put(`main/${TEST_REPO_ID}/fingerprint/ci`, fingerprint("-C debuginfo=0"));
+    for (const name of ["main", "wip/no-ci-0", "feature/full-alert", "feature/partial-alert"]) {
+      await env.CACHE.put(`ramas/${TEST_REPO_ID}/${await branchKey(name)}/fingerprint/sandbox`, fingerprint("-D warnings"));
+    }
+
+    const res = await diffApp.request(`/v1/stats/branches?repo=${TEST_REPO_ID}&includeDiff=true`, auth(), env);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      orphans: { mainBranchWrites: number; noCiBranches: number; noCiWrites: number };
+      branches: { branch: string; reuseStatus: string; fingerprintDiff?: unknown }[];
+    };
+    expect(body.orphans).toMatchObject({ mainBranchWrites: 1000, noCiBranches: 12, noCiWrites: 6000 });
+    const byName = Object.fromEntries(body.branches.map((b) => [b.branch, b]));
+    expect(byName["main"]?.fingerprintDiff).toBeUndefined();
+    expect(byName["wip/no-ci-0"]?.fingerprintDiff).toBeUndefined();
+    expect(Array.isArray(byName["feature/full-alert"]?.fingerprintDiff)).toBe(true);
+    expect(Array.isArray(byName["feature/partial-alert"]?.fingerprintDiff)).toBe(true);
+  });
 });
 
 async function put(key: string, body: string) {

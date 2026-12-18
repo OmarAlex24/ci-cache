@@ -50,10 +50,15 @@ fails if it is unset; `audit-cache.sh` checks the owner against
 - Worker: your deployment (`CI_CACHE_URL`; in workflows the Actions
   **secret** `secrets.CI_CACHE_URL`, never a variable, so GitHub masks it).
   Engine repo `OmarAlex24/ci-cache`, or your fork, checked out at
-  `CI_CACHE_REPO`. Its README and `openapi.yaml` are the contract. API only:
-  there is no dashboard. No deployment yet? `bash scripts/bootstrap.sh
+  `CI_CACHE_REPO`. Its README and `openapi.yaml` are the contract. The Worker
+  stays API-only, and the repo ships an optional standalone local `dashboard/`
+  UI that reads `/v1/stats*` with an `rk_` key. No deployment yet? `bash scripts/bootstrap.sh
   --allowed-owners <owner> --dry-run` in the engine repo, then without
   `--dry-run` (with the owner's OK: it writes to their Cloudflare account).
+  For production performance, enable **R2 Local Uploads**
+  (`pnpm wrangler r2 bucket local-uploads enable <bucket>`) and deploy on a
+  **Custom Domain** (`--domain <host>`) so Cloudflare's `caches.default` edge
+  cache accelerates reads (`.workers.dev` skips the Cache API).
 - One R2 bucket (`bootstrap.sh` defaults to `ci-cache`; put it near whoever
   compiles with `--location`). Metrics go to Workers Analytics Engine.
 - **Tiers.** The identity decides the tier. The client never chooses it.
@@ -61,25 +66,31 @@ fails if it is unset; `audit-cache.sh` checks the owner against
   | Who | Tier | Reads | Writes |
   | --- | --- | --- | --- |
   | CI, `push` to main | `main` | `main/` | `main/` |
-  | CI, pull request, or a push to another branch | `rama` | own branch, then `main/` | own branch |
+  | CI, pull request, or a push to another branch | `rama` | own branch, `main/`, optional stacked `baseBranch` (or `[main, [own,] shared]` on opt-in `SHARED_RAMA_REPOS`) | own branch (or shared non-main pool) |
   | CI, other event on main (schedule, dispatch) | `main-ro` | `main/` | nothing |
-  | Sandbox key `sk_…` | always `rama` | own branch, then `main/` | own branch |
+  | Sandbox key `sk_…` on `main`/`master` | `main-ro` when `SANDBOX_MAIN_READONLY=true` or (`auto` + `X-CI-Cache-RO-Capable: 1`); else `rama` | `main/` (on `main-ro`) or own branch then `main/` | nothing on `main-ro` |
+  | Sandbox key `sk_…` on non-main branch | `rama` | own branch, `main/`, optional `baseBranch` (or `[main, shared]` on `SHARED_RAMA_REPOS`) | own branch (or shared pool) |
 
   An agent's mistake can never reach `main/`. Branches expire after 7 days
   and `main/` after 30, counted from upload.
 - **Sessions:** `POST /v1/session` with a GitHub OIDC token (audience
-  `ci-cache`) or a sandbox key. It returns an HMAC session token valid for 6 h.
+  `ci-cache`) or a sandbox key. It returns an HMAC session token valid for 6 h
+  and emits `X-CI-Cache-Colo` with the serving Cloudflare datacenter (`cf.colo`).
 - **Protocols:** Turbo at `/v8/artifacts`, WebDAV at `/dav/` for sccache,
   Go build cache objects at `/v1/go/:actionId` for `GOCACHEPROG`, portable
   CICA0001 archives at `/v1/archive/*`, cache fingerprints at
-  `/v1/fingerprint`. Stats at `/v1/stats` and
-  `/v1/stats/branches` take an `rk_…` key. Bad credentials are rate limited
-  per IP (429); valid ones never are.
+  `/v1/fingerprint`, and sanitized Turbo run digests at `/v1/fingerprint/turbo`.
+  Stats at `/v1/stats`, `/v1/stats/branches`, `/v1/stats/timeseries`,
+  `/v1/stats/repos` and `/v1/stats/storage` take an `rk_…` key. Bad credentials
+  are rate limited per IP (429); valid ones never are.
 - **CI side:** the `OmarAlex24/ci-cache/setup@v1` action (session,
   `mount-workdir: auto`, sccache, fingerprint comparison) and
-  `OmarAlex24/ci-cache/report@v1` (job summary). Sandbox side:
-  `scripts/ci-cache-env.sh` (session, then fingerprint upload; sourcing
-  `~/.ci-cache.env` renews it), installed by `scripts/install-sandbox.sh`.
+  `OmarAlex24/ci-cache/report@v1` (job summary, late-job toolchain drift check,
+  and cross-side Turbo miss attribution). Sandbox side:
+  `scripts/ci-cache-env.sh` (per-checkout/worktree session, proactive parity
+  warning, fingerprint upload), `scripts/ci-cache-hook.sh` (fast-path `BASH_ENV`),
+  and `scripts/ci-cache-check.sh` (doctor CLI + `--upload-turbo`), installed by
+  `scripts/install-sandbox.sh`.
 
 Full detail, with inputs, outputs and every exported variable:
 `references/engine.md`.
@@ -154,8 +165,10 @@ into `sandbox_keys.json`. It prints only names and the next commands.
 merged file, never a lone entry. → `references/keys.md`.
 
 ### 3. CI wiring
-Put the action early, before rust-cache. Give the job
-`permissions: id-token: write`.
+Put toolchain setup steps (`pnpm/action-setup`, `actions/setup-node`, `actions/setup-go`,
+Rust toolchain rename) **before** `ci-cache/setup@v1` so the setup-time fingerprint
+captures the real toolchain versions, and put `Swatinem/rust-cache` **after**
+`ci-cache/setup@v1`. Give the job `permissions: id-token: write`.
 
 ```yaml
       - id: cache
@@ -189,9 +202,13 @@ Then follow the guide for each stack:
 - **Archives** (`references/archives.md`): use `ci-cache/cache` for large portable
   install/tool archives (`GOMODCACHE`, Playwright, pnpm/uv, DuckDB), with explicit
   key/restore-key design.
-- **Turbo** (`references/turbo.md`): delete the Vercel `TURBO_TOKEN` and
-  `TURBO_TEAM` from `env:`, check that `TURBO_API` points at the Worker, and
-  check `turbo.json`'s env and signature settings.
+- **Turbo** (`references/turbo.md`): put `pnpm/action-setup` and
+  `actions/setup-node` before `ci-cache/setup`, pin Node (`.nvmrc`/`.node-version`/
+  `engines.node`), delete Vercel `TURBO_TOKEN`/`TURBO_TEAM` from `env:`, check
+  `TURBO_API` points at the Worker, audit `turbo.json` traps (`CI`, `NODE_ENV`,
+  `envMode`, `frameworkInference`, `cache: false`, `.turbo` in `.gitignore`), and
+  rely on `report@v1` + `ci-cache-check.sh --upload-turbo` for cross-side miss
+  attribution.
 - **Docker** (`references/docker.md`):
   - export the cache runtime with `actions/github-script`;
   - build with `type=gha` (`mode=max`), and retry once without the cache;
@@ -328,17 +345,30 @@ template. → `references/sandbox.md`.
   sourced it before the switch and never again still holds the old token.
 - **Not rebased.** PR CI compiles the merge with main. Rebase right before
   the sandbox's final build, or the crates that main changed will miss.
-- **Misreading `reuseAlert`.** It stays false below 20 sandbox writes, and
-  it is also true on branches that CI never read (`no-ci` in
-  `cache-stats.sh`). Read the ratio, not only the flag.
+- **Wrong step order (`setup-node`/`setup-go` after `ci-cache/setup`).**
+  The setup-time fingerprint sees the runner image's default Node/Go instead of
+  the job's pinned version, producing false matches or false mismatches until
+  `report@v1` detects late-job drift. Always run toolchain setup before
+  `ci-cache/setup` (and keep `rust-cache` after `ci-cache/setup`).
+- **Node version / `turbo.json` drift.** Unpinned Node majors, `CI` or
+  `NODE_ENV` in `turbo.json` `env`/`globalEnv`, `envMode: loose`, `cache: false`,
+  or unignored `.turbo/` bust Turbo remote hits. Run
+  `bash ~/.ci-cache/ci-cache-check.sh` in the sandbox to catch these before pushing.
+- **Misreading `reuseAlert` / orphans.** `reuseAlert` requires `ciReads > 0`
+  and excludes `main`/`master` (`unreachable_main`) and WIP branches (`no_ci`);
+  check `orphans` and `partialReuseAlert` in `/v1/stats/branches` and
+  `cache-stats.sh` as well.
 - **`ignore-error=true` on `--cache-to` covers only the export.** A cache
   that can't be set up or read still fails the build, so retry without it.
 - **One `target/` lock serializes cargo tasks.** Grep the logs for
   `Blocking waiting for file lock on build directory`.
 - **Restoring large caches before the tasks start delays all of them.**
   Restoring ~890 MB of `target/` cost ~60 s and made the job slower.
-- **Comparing runs across machine classes.** iowait around 2 % versus
-  15–23 % dominates the variance.
+- **Comparing runs across runner migrations or machine classes.** Different
+  runner fleets (e.g. Boat WEUR vs InstaBox US) or iowait (~2 % vs 15–23 %)
+  dominate variance. Check `X-CI-Cache-Colo`, `Server-Timing`, `/v1/stats/timeseries`,
+  and use `job-durations.sh --by-runner` (which warns when runner labels change
+  across `--compare`).
 
 ## Rollback
 

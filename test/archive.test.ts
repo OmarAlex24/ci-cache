@@ -250,7 +250,7 @@ describe("archive cache worker", () => {
     expect((await jsonCall(who, "POST", "/v1/archive/resolve", { key: unique("missing") }, testEnv)).status).toBe(200);
     expect(points).toHaveLength(1);
     expect((points[0]?.blobs ?? []).slice(3, 6)).toEqual(["archive", "miss", ""]);
-    expect((points[0]?.doubles ?? [])).toEqual([0, 0]);
+    expect((points[0]?.doubles ?? [])).toEqual([0, 0, expect.any(Number), expect.any(Number), 0]);
   });
 
   it("main-ro cannot create, upload, complete or abort archive writes", async () => {
@@ -453,7 +453,7 @@ describe("archive cache worker", () => {
     const hit = await (await jsonCall(pr(branch), "POST", "/v1/archive/resolve", { key: key2 })).json<Record<string, unknown>>();
     expect(hit.blobId).toBe(saved.claims.blobId);
     expect((points.at(-1)?.blobs ?? []).slice(3, 6)).toEqual(["archive", "write", "sandbox"]);
-    expect((points.at(-1)?.doubles ?? [])).toEqual([0, 0]);
+    expect((points.at(-1)?.doubles ?? [])).toEqual([0, 0, expect.any(Number), expect.any(Number), 0]);
 
     const repeat = await jsonCall(sandbox(branch), "POST", "/v1/archive/uploads", { key: key2, size: bytes.byteLength, sha256: saved.digest });
     expect(await repeat.json()).toEqual({ status: "exists" });
@@ -532,7 +532,7 @@ describe("archive cache worker", () => {
     expect(firstChunk.status).toBe(206);
     expect(points).toHaveLength(1);
     expect((points[0]?.blobs ?? []).slice(3, 6)).toEqual(["archive", "hit", "sandbox"]);
-    expect((points[0]?.doubles ?? [])).toEqual([100, 0]);
+    expect((points[0]?.doubles ?? [])).toEqual([100, 0, expect.any(Number), expect.any(Number), 32]);
     const retry = await call(pr(branch), "GET", blobPath, { headers: { range: "bytes=0-31", "x-archive-retry": "1" } }, testEnv);
     expect(retry.status).toBe(206);
     expect(points).toHaveLength(1);

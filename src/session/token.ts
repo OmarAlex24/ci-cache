@@ -10,6 +10,15 @@ export const SESSION_KINDS = ["ci", "sandbox"] as const;
 export type SessionKind = (typeof SESSION_KINDS)[number];
 export const SESSION_POOLS = ["shared"] as const;
 export type SessionPool = (typeof SESSION_POOLS)[number];
+export const MAX_SOURCE_LABEL_LENGTH = 64;
+
+/** Normalizes a sandbox key label or CI workflow name for telemetry; returns undefined when empty. */
+export function sanitizeSourceLabel(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  // oxlint-disable-next-line no-control-regex -- stripping control characters is intentional
+  const clean = value.replace(/[\x00-\x1f\x7f]+/gu, " ").trim().slice(0, MAX_SOURCE_LABEL_LENGTH).trim();
+  return clean === "" ? undefined : clean;
+}
 
 export interface SessionClaims {
   v: 1;
@@ -29,6 +38,8 @@ export interface SessionClaims {
   pool?: SessionPool;
   /** Optional: true on shared-pool CI sessions when the repo has isolated/branch-bound sandbox keys. */
   hasBoundKeys?: boolean;
+  /** Optional telemetry source label (sandbox key label or CI workflow name, <= 64 chars). */
+  src?: string;
 }
 
 const MAX_TOKEN_LENGTH = 4096;
@@ -95,6 +106,7 @@ function isSessionClaims(value: unknown): value is SessionClaims {
     SESSION_KINDS.includes(c.kind as SessionKind) &&
     (c.baseBranch === undefined || (typeof c.baseBranch === "string" && c.baseBranch !== "")) &&
     (c.pool === undefined || SESSION_POOLS.includes(c.pool as SessionPool)) &&
-    (c.hasBoundKeys === undefined || typeof c.hasBoundKeys === "boolean")
+    (c.hasBoundKeys === undefined || typeof c.hasBoundKeys === "boolean") &&
+    (c.src === undefined || (typeof c.src === "string" && c.src !== "" && c.src.length <= MAX_SOURCE_LABEL_LENGTH))
   );
 }

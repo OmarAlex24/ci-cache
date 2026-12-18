@@ -1,7 +1,7 @@
 // Pure arithmetic over counters: hit splits, sandbox reuse, and the cost estimates shown in
 // the KPI strip. Prices are list prices (2026) and stated here so they're easy to audit.
 
-import type { BranchRow, Costs, Counters, HitSplit, Range, Reuse, StorageSource } from "./types.ts";
+import type { BranchProtocolReuse, BranchRow, Costs, Counters, HitSplit, Range, Reuse, StorageSource } from "./types.ts";
 import { emptyCounters } from "./parse.ts";
 
 export const GB = 1e9;
@@ -51,18 +51,46 @@ export function hitSplit(c: Counters): HitSplit {
   };
 }
 
-/** Share of what sandboxes wrote that PR CI then hit. CI can hit an object twice: capped at 1. */
+const MAIN_BRANCHES = new Set(["main", "master"]);
+
+/** True when a branch's sandbox writes are reachable by PR CI (not main/master and CI actually read it). */
+export function isBranchReuseEligible(b: Pick<BranchRow, "branch" | "ciReads" | "reuseStatus">): boolean {
+  if (b.reuseStatus === "unreachable_main" || b.reuseStatus === "no_ci") return false;
+  if (MAIN_BRANCHES.has(b.branch)) return false;
+  return b.ciReads > 0;
+}
+
+/** True when one protocol on a branch is eligible for reuse ratio / alert accounting. */
+export function isProtocolReuseEligible(
+  branch: Pick<BranchRow, "branch" | "reuseStatus">,
+  proto: Pick<BranchProtocolReuse, "ciReads" | "reuseStatus">,
+): boolean {
+  if (branch.reuseStatus === "unreachable_main" || MAIN_BRANCHES.has(branch.branch)) return false;
+  if (proto.reuseStatus === "unreachable_main" || proto.reuseStatus === "no_ci") return false;
+  return proto.ciReads > 0;
+}
+
+/**
+ * Share of what sandboxes wrote that PR CI then hit, excluding unreachable `main`/`master`
+ * writes and `no_ci` branches (`ciReads === 0`). Clamped per branch (`min(1, hits/writes)`)
+ * weighted by `sandboxWrites` so multi-run branches never mask 0%-reuse branches.
+ */
 export function reuseOf(branches: readonly BranchRow[]): Reuse {
   let sandboxWrites = 0;
   let ciHitsOnSandboxObjects = 0;
+  let weightedClampedHits = 0;
   let alerts = 0;
   for (const b of branches) {
+    if (!isBranchReuseEligible(b)) continue;
     sandboxWrites += b.sandboxWrites;
     ciHitsOnSandboxObjects += b.ciHitsOnSandboxObjects;
+    if (b.sandboxWrites > 0) {
+      weightedClampedHits += Math.min(b.sandboxWrites, b.ciHitsOnSandboxObjects);
+    }
     if (b.reuseAlert) alerts++;
   }
   return {
-    rate: sandboxWrites > 0 ? Math.min(1, ciHitsOnSandboxObjects / sandboxWrites) : null,
+    rate: sandboxWrites > 0 ? weightedClampedHits / sandboxWrites : null,
     sandboxWrites,
     ciHitsOnSandboxObjects,
     alerts,

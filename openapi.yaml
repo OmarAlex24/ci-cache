@@ -118,6 +118,9 @@ paths:
           headers:
             Cache-Control:
               schema: { const: no-store }
+            X-CI-Cache-Colo:
+              description: Serving Cloudflare edge datacenter IATA code (`cf.colo`), present when running on Cloudflare.
+              schema: { type: string, examples: [CDG, IAD] }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/SessionResponse" }
@@ -778,6 +781,72 @@ paths:
         "429": { $ref: "#/components/responses/TooManyRequests" }
         "404": { $ref: "#/components/responses/NotFound" }
 
+  /v1/fingerprint/turbo:
+    description: |
+      Sanitized `v: 1` Turborepo run digest (`report/report.sh` and `scripts/ci-cache-check.sh --upload-turbo`)
+      used for automatic cross-side miss root-cause attribution. Contains no raw environment
+      variable values (secret-named keys are redacted to `<redacted-set>`; non-secret values
+      are truncated 16-hex SHA-256 hashes) and strips `user`, `repoPath`, `command`,
+      `cliArguments`, `expandedOutputs` and `logFile`. Stored strictly under the session's
+      tier prefix (`ramas/<repoId>/<branchKey>/fingerprint/turbo-<kind>`, plus shared sandbox
+      mirror on `SHARED_RAMA_REPOS`, and `main/<repoId>/fingerprint/turbo-ci`) and not counted
+      in metrics.
+    put:
+      tags: [fingerprint]
+      summary: Stores the session's sanitized Turbo run digest
+      operationId: putTurboFingerprint
+      security: [{ sessionToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TurboRunDigest" }
+      responses:
+        "204": { description: "Stored (replaces the previous digest of the same kind and branch)" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: Read-only token (main-ro)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "413":
+          description: Larger than 64 KB (by the real body size, not only Content-Length)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+    get:
+      tags: [fingerprint]
+      summary: Returns the counterpart sanitized Turbo run digest
+      operationId: getTurboFingerprint
+      description: |
+        - branch-tier CI (`rama`, kind `ci`): the sandbox digest of its own branch (and,
+          for `pool: "shared"` sessions, falling back to the repo's shared sandbox copy);
+        - sandbox: the CI digest of its branch, otherwise main's CI digest;
+        - `main` and `main-ro`: none (404).
+      security: [{ sessionToken: [] }]
+      responses:
+        "200":
+          description: The counterpart sanitized Turbo run digest
+          headers:
+            X-Fingerprint-Kind:
+              description: Who wrote it.
+              schema: { type: string, enum: [sandbox, ci] }
+            X-Fingerprint-Source:
+              description: "`branch` (the session's branch), `shared` (the repo's shared non-main pool), or `main`."
+              schema: { type: string, enum: [branch, shared, main] }
+            Last-Modified:
+              schema: { type: string }
+            Cache-Control:
+              schema: { const: no-store }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TurboRunDigest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
   /v1/stats:
     get:
       tags: [metrics]
@@ -816,20 +885,24 @@ paths:
       summary: Per-branch reuse of what the sandbox wrote
       operationId: getBranchStats
       description: |
-        Per branch (`rama` tier only): sandbox writes, CI reads and hits, and CI hits on
-        objects the sandbox wrote, broken down by protocol. `reuseAlert` is `true` when
-        any protocol wrote at least `REUSE_ALERT_MIN_WRITES` objects and CI hit none of
-        them: one archive hit cannot hide missed Rust or Go compilations. With
-        `includeDiff=true`, the first ten alert branches also carry a server-side diff of
-        the sandbox and CI fingerprints, with secret-looking values redacted. See
-        `scripts/cache-fingerprint.sh`.
+        Per branch (`rama` tier only): sandbox writes (objects & bytes), CI reads, hits,
+        misses, hits by writer (`main`, CI branch, sandbox), and CI time saved, broken down
+        by protocol. `reuseAlert` is `true` only on non-main branches (excluding `MAIN_REFS`)
+        when a protocol wrote at least `REUSE_ALERT_MIN_WRITES` objects, CI read the branch
+        (`ciReads > 0`), and CI hit none of those sandbox objects. `partialReuseAlert` is
+        `true` when CI hit some sandbox objects (< 50 % of `sandboxWrites`) while still
+        missing at least `REUSE_ALERT_MIN_WRITES` reads. Top-level `orphans` summarizes
+        unreachable `main`/`master` writes and `no_ci` WIP branches separately. With
+        `includeDiff=true`, up to ten branches receive a redacted server-side fingerprint
+        diff, prioritizing `reuseAlert` first and `partialReuseAlert` second so
+        `unreachable_main` and `no_ci` branches never steal slots.
       security: [{ statsKey: [] }]
       parameters:
         - $ref: "#/components/parameters/Repo"
         - $ref: "#/components/parameters/Range"
         - name: includeDiff
           in: query
-          description: Include sandbox-vs-CI fingerprint diffs on up to ten alert branches.
+          description: Include sandbox-vs-CI fingerprint diffs on up to ten alert / partial-alert branches.
           schema: { type: boolean, default: false }
       responses:
         "200":
@@ -848,6 +921,59 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
+        "502": { $ref: "#/components/responses/AnalyticsUnavailable" }
+        "503": { $ref: "#/components/responses/MetricsNotConfigured" }
+
+  /v1/stats/timeseries:
+    get:
+      tags: [metrics]
+      summary: Time-bucketed cache traffic, R2 latency and active Cloudflare colos
+      operationId: getTimeseriesStats
+      description: |
+        Returns hourly or daily buckets for one repository using Analytics Engine's native
+        `toStartOfInterval`. Latency aggregates (`avgR2Ms`, `p95R2Ms`) and `colos` filter on
+        `blob9 != ''` so pre-upgrade zero rows never bias latency percentiles.
+      security: [{ statsKey: [] }]
+      parameters:
+        - $ref: "#/components/parameters/Repo"
+        - $ref: "#/components/parameters/Range"
+        - name: bucket
+          in: query
+          description: Bucket size (`hour` default for <= 24h, `day` default for >= 7d).
+          schema: { type: string, enum: [hour, day] }
+        - name: from
+          in: query
+          description: Optional ISO 8601 start timestamp (within the last 90 days).
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          description: Optional ISO 8601 end timestamp (must be later than `from`; span <= 90 days).
+          schema: { type: string, format: date-time }
+        - name: protocol
+          in: query
+          description: Optional protocol filter.
+          schema: { type: string, enum: [turbo, sccache, go, archive] }
+        - name: kind
+          in: query
+          description: Optional session kind filter.
+          schema: { type: string, enum: [ci, sandbox] }
+      responses:
+        "200":
+          description: Time-bucketed metrics
+          headers:
+            Cache-Control:
+              schema: { const: no-store }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TimeseriesResponse" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: The key is limited to other repositories
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
         "502": { $ref: "#/components/responses/AnalyticsUnavailable" }
         "503": { $ref: "#/components/responses/MetricsNotConfigured" }
 
@@ -1209,22 +1335,53 @@ components:
           items: { $ref: "#/components/schemas/ArchivePart" }
     Counters:
       type: object
-      required: [requests, hits, hitsFromMain, misses, writes, bytesRead, bytesWritten, timeSavedMs, hitRate]
+      required:
+        - requests
+        - hits
+        - hitsFromMain
+        - hitsFromSandbox
+        - hitsFromCiBranch
+        - misses
+        - writes
+        - bytesRead
+        - bytesReadFromSandbox
+        - bytesReadFromMain
+        - bytesReadFromCiBranch
+        - bytesWritten
+        - timeSavedMs
+        - timeSavedFromSandboxMs
+        - timeSavedFromMainMs
+        - timeSavedFromCiBranchMs
+        - hitRate
       properties:
         requests: { type: number, description: "Object reads (GET) + writes (PUT)" }
         hits: { type: number, description: "Hits, including those served from main/" }
         hitsFromMain: { type: number, description: "rama-tier hits served from main/" }
+        hitsFromSandbox: { type: number, description: "Hits served from objects written by sandboxes" }
+        hitsFromCiBranch: { type: number, description: "rama-tier hits served from objects written by CI on a branch" }
         misses: { type: number }
         writes: { type: number }
         bytesRead: { type: number, description: "Bytes served on hits" }
+        bytesReadFromSandbox: { type: number, description: "Bytes served on hits of sandbox-written objects" }
+        bytesReadFromMain: { type: number, description: "Bytes served on rama-tier hits from main/" }
+        bytesReadFromCiBranch: { type: number, description: "Bytes served on rama-tier hits of CI-written branch objects" }
         bytesWritten: { type: number }
         timeSavedMs: { type: number, description: "Sum of x-artifact-duration of the hits (only Turbo reports it)" }
+        timeSavedFromSandboxMs: { type: number, description: "Stored duration of hits on sandbox-written objects" }
+        timeSavedFromMainMs: { type: number, description: "Stored duration of rama-tier hits from main/" }
+        timeSavedFromCiBranchMs: { type: number, description: "Stored duration of rama-tier hits on CI-written branch objects" }
         hitRate:
           type: [number, "null"]
           description: hits / (hits + misses), with 4 decimals; null with no reads
+    KindCountersMap:
+      type: object
+      required: [ci, sandbox]
+      properties:
+        ci: { $ref: "#/components/schemas/Counters" }
+        sandbox: { $ref: "#/components/schemas/Counters" }
     StatsResponse:
       type: object
-      required: [repoId, range, generatedAt, totals, byTier, byKind, byProtocol]
+      required: [repoId, range, generatedAt, totals, byTier, byKind, byProtocol, byProtocolKind]
       properties:
         repoId: { type: integer }
         range: { type: string, enum: ["1h", "24h", "7d", "30d", "90d"] }
@@ -1237,12 +1394,7 @@ components:
             main: { $ref: "#/components/schemas/Counters" }
             main-ro: { $ref: "#/components/schemas/Counters" }
             rama: { $ref: "#/components/schemas/Counters" }
-        byKind:
-          type: object
-          required: [ci, sandbox]
-          properties:
-            ci: { $ref: "#/components/schemas/Counters" }
-            sandbox: { $ref: "#/components/schemas/Counters" }
+        byKind: { $ref: "#/components/schemas/KindCountersMap" }
         byProtocol:
           type: object
           required: [turbo, sccache, go, archive]
@@ -1251,15 +1403,58 @@ components:
             sccache: { $ref: "#/components/schemas/Counters" }
             go: { $ref: "#/components/schemas/Counters" }
             archive: { $ref: "#/components/schemas/Counters" }
+        byProtocolKind:
+          type: object
+          description: Crossed breakdown of protocol x session kind (CI vs sandbox per protocol).
+          required: [turbo, sccache, go, archive]
+          properties:
+            turbo: { $ref: "#/components/schemas/KindCountersMap" }
+            sccache: { $ref: "#/components/schemas/KindCountersMap" }
+            go: { $ref: "#/components/schemas/KindCountersMap" }
+            archive: { $ref: "#/components/schemas/KindCountersMap" }
+    ReuseStatus:
+      type: string
+      enum: [unreachable_main, no_ci, ci_only, low_volume, alert, partial, ok]
+      description: Classification of sandbox-to-CI cache reuse health for a branch or protocol.
     BranchProtocolStats:
       type: object
-      required: [sandboxWrites, ciReads, ciHits, ciHitsOnSandboxObjects, reuseAlert]
+      required:
+        - sandboxWrites
+        - sandboxWriteBytes
+        - ciReads
+        - ciHits
+        - ciMisses
+        - ciHitsFromMain
+        - ciHitsFromCiBranch
+        - ciHitsOnSandboxObjects
+        - ciTimeSavedMs
+        - ciTimeSavedFromSandboxMs
+        - reuseAlert
+        - partialReuseAlert
+        - reuseStatus
       properties:
         sandboxWrites: { type: number, description: "Objects the sandbox wrote on the branch with this protocol" }
+        sandboxWriteBytes: { type: number, description: "Bytes the sandbox wrote on the branch with this protocol" }
         ciReads: { type: number, description: "CI reads on the branch (hits + misses)" }
         ciHits: { type: number, description: "CI hits (from the branch or from main/)" }
+        ciMisses: { type: number, description: "CI misses on the branch" }
+        ciHitsFromMain: { type: number, description: "CI hits served from main/" }
+        ciHitsFromCiBranch: { type: number, description: "CI hits on objects CI itself wrote on the branch" }
         ciHitsOnSandboxObjects: { type: number, description: "CI hits on objects the sandbox wrote with this protocol" }
+        ciTimeSavedMs: { type: number, description: "Total stored duration (ms) of CI hits on the branch" }
+        ciTimeSavedFromSandboxMs: { type: number, description: "Stored duration (ms) of CI hits on sandbox-written objects" }
         reuseAlert: { type: boolean }
+        partialReuseAlert: { type: boolean }
+        reuseStatus: { $ref: "#/components/schemas/ReuseStatus" }
+    BranchOrphans:
+      type: object
+      required: [mainBranchWrites, mainBranchBytes, noCiBranches, noCiWrites, noCiBytes]
+      properties:
+        mainBranchWrites: { type: number, description: "Sandbox writes recorded on unreachable MAIN_REFS branch prefixes" }
+        mainBranchBytes: { type: number, description: "Bytes written by sandboxes to unreachable MAIN_REFS branch prefixes" }
+        noCiBranches: { type: integer, description: "Count of non-main branches where sandboxes wrote and CI never read" }
+        noCiWrites: { type: number, description: "Total sandbox writes on no_ci branches" }
+        noCiBytes: { type: number, description: "Total sandbox bytes written on no_ci branches" }
     FingerprintDiffEntry:
       type: object
       required: [class, item, sandbox, ci]
@@ -1270,14 +1465,37 @@ components:
         ci: { type: string, description: "CI value, redacted when needed; (missing) if absent" }
     BranchStats:
       type: object
-      required: [branch, sandboxWrites, ciReads, ciHits, ciHitsOnSandboxObjects, reuseAlert, byProtocol]
+      required:
+        - branch
+        - sandboxWrites
+        - sandboxWriteBytes
+        - ciReads
+        - ciHits
+        - ciMisses
+        - ciHitsFromMain
+        - ciHitsFromCiBranch
+        - ciHitsOnSandboxObjects
+        - ciTimeSavedMs
+        - ciTimeSavedFromSandboxMs
+        - reuseAlert
+        - partialReuseAlert
+        - reuseStatus
+        - byProtocol
       properties:
         branch: { type: string }
         sandboxWrites: { type: number, description: "Objects the sandbox wrote on the branch, all protocols" }
+        sandboxWriteBytes: { type: number, description: "Bytes the sandbox wrote on the branch, all protocols" }
         ciReads: { type: number, description: "CI reads on the branch (hits + misses), all protocols" }
         ciHits: { type: number, description: "CI hits (from the branch or from main/), all protocols" }
+        ciMisses: { type: number, description: "CI misses on the branch, all protocols" }
+        ciHitsFromMain: { type: number, description: "CI hits served from main/, all protocols" }
+        ciHitsFromCiBranch: { type: number, description: "CI hits on CI-written branch objects, all protocols" }
         ciHitsOnSandboxObjects: { type: number, description: "CI hits on objects the sandbox wrote, all protocols" }
+        ciTimeSavedMs: { type: number, description: "Total stored duration (ms) of CI hits, all protocols" }
+        ciTimeSavedFromSandboxMs: { type: number, description: "Stored duration (ms) of CI hits on sandbox-written objects" }
         reuseAlert: { type: boolean, description: "True when any protocol's per-protocol alert is true" }
+        partialReuseAlert: { type: boolean, description: "True when any protocol's partial reuse alert is true" }
+        reuseStatus: { $ref: "#/components/schemas/ReuseStatus" }
         byProtocol:
           type: object
           required: [turbo, sccache, go, archive]
@@ -1292,16 +1510,118 @@ components:
           items: { $ref: "#/components/schemas/FingerprintDiffEntry" }
     BranchesResponse:
       type: object
-      required: [repoId, range, generatedAt, reuseAlertMinWrites, branches]
+      required: [repoId, range, generatedAt, reuseAlertMinWrites, orphans, branches]
       properties:
         repoId: { type: integer }
         range: { type: string, enum: ["1h", "24h", "7d", "30d", "90d"] }
         generatedAt: { type: string, format: date-time }
         reuseAlertMinWrites: { type: integer }
+        orphans: { $ref: "#/components/schemas/BranchOrphans" }
         branches:
           type: array
           description: Sorted by sandbox writes, highest first
           items: { $ref: "#/components/schemas/BranchStats" }
+    TimeseriesBucket:
+      type: object
+      required:
+        - bucketStart
+        - requests
+        - hits
+        - hitsFromMain
+        - hitsFromSandbox
+        - misses
+        - writes
+        - bytesRead
+        - bytesWritten
+        - timeSavedMs
+        - hitRate
+        - avgR2Ms
+        - p95R2Ms
+        - colos
+      properties:
+        bucketStart: { type: string, format: date-time }
+        requests: { type: number }
+        hits: { type: number }
+        hitsFromMain: { type: number }
+        hitsFromSandbox: { type: number }
+        misses: { type: number }
+        writes: { type: number }
+        bytesRead: { type: number }
+        bytesWritten: { type: number }
+        timeSavedMs: { type: number }
+        hitRate: { type: [number, "null"] }
+        avgR2Ms: { type: [number, "null"], description: "Mean R2 I/O duration in ms over telemetry rows with cf.colo set; null when absent" }
+        p95R2Ms: { type: [number, "null"], description: "Weighted p95 R2 I/O duration in ms over telemetry rows with cf.colo set; null when absent" }
+        colos:
+          type: array
+          description: Top Cloudflare edge datacenter IATA codes observed in this bucket.
+          items: { type: string }
+    TimeseriesResponse:
+      type: object
+      required: [repoId, range, bucket, from, to, protocol, kind, generatedAt, buckets]
+      properties:
+        repoId: { type: integer }
+        range: { type: string, enum: ["1h", "24h", "7d", "30d", "90d"] }
+        bucket: { type: string, enum: [hour, day] }
+        from: { type: [string, "null"], format: date-time }
+        to: { type: [string, "null"], format: date-time }
+        protocol: { type: [string, "null"], enum: [turbo, sccache, go, archive, null] }
+        kind: { type: [string, "null"], enum: [ci, sandbox, null] }
+        generatedAt: { type: string, format: date-time }
+        buckets:
+          type: array
+          items: { $ref: "#/components/schemas/TimeseriesBucket" }
+    TurboRunDigestTask:
+      type: object
+      required: [hash, status, cacheable, durationMs, inputsHash, inputsCount, dependencies]
+      properties:
+        hash: { type: string }
+        status: { type: string, enum: [HIT, MISS, UNKNOWN] }
+        source: { type: [string, "null"], enum: [REMOTE, LOCAL, null] }
+        cacheable: { type: boolean }
+        durationMs: { type: integer, minimum: 0 }
+        hashOfExternalDependencies: { type: string }
+        inputsHash: { type: string }
+        inputsCount: { type: integer, minimum: 0 }
+        dependencies:
+          type: array
+          items: { type: string }
+        framework: { type: string }
+        envConfigured:
+          type: object
+          description: Map of env var name to 16-hex SHA-256 hash or `<redacted-set>` (never raw values).
+          additionalProperties: { type: string }
+        envInferred:
+          type: object
+          description: Map of inferred env var name to 16-hex SHA-256 hash or `<redacted-set>` (never raw values).
+          additionalProperties: { type: string }
+    TurboRunDigest:
+      type: object
+      required: [v]
+      properties:
+        v: { const: 1 }
+        turboVersion: { type: string }
+        envMode: { type: string }
+        frameworkInference: { type: [boolean, "null"] }
+        scmSha: { type: [string, "null"] }
+        global:
+          type: object
+          properties:
+            hash: { type: string }
+            hashOfExternalDependencies: { type: string }
+            hashOfInternalDependencies: { type: string }
+            files:
+              type: object
+              additionalProperties: { type: string }
+            envConfigured:
+              type: object
+              additionalProperties: { type: string }
+            envInferred:
+              type: object
+              additionalProperties: { type: string }
+        tasks:
+          type: object
+          additionalProperties: { $ref: "#/components/schemas/TurboRunDigestTask" }
     StorageTotals:
       type: object
       required: [bytes, objects]

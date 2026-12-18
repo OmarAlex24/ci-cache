@@ -202,7 +202,7 @@ set), work on the PR's head branch, and rebase onto `origin/main` before the
 final build. The manual `source ~/.ci-cache.env` flow remains the documented
 fallback when the launcher can't set `BASH_ENV`.
 
-## Per session: refresh, branch, rebase
+## Per session: refresh, worktrees, main-ro, stacked PRs, and shared pools
 
 In the sandbox, from the repo directory:
 
@@ -213,6 +213,34 @@ bash ~/.ci-cache/install-gocache.sh        # Go repos, when delivered; a no-op o
 bash ~/.ci-cache/ci-cache-env.sh && source ~/.ci-cache.env
 ```
 
+- **Per-checkout & git worktree isolation.** Each checkout / git worktree writes its
+  own mode-600 env file under `~/.ci-cache/envs/<sha256(checkout)[:16]>.env` (and
+  updates the `~/.ci-cache.env` symlink/copy for manual shells). Parallel agents in
+  separate worktrees never overwrite each other's branch tokens.
+- **Fast-path `BASH_ENV` hook (`ci-cache-hook.sh`).** On cached shells where the
+  per-checkout env file already matches the current git branch and isn't near expiry,
+  the hook loads it in pure bash without spawning curls or renewing.
+- **Read-only `main-ro` on `main`/`master`.** When a sandbox sits on `main` or
+  `master` (any ref in `MAIN_REFS`), `ci-cache-env.sh` sends `X-CI-Cache-RO-Capable: 1`;
+  under `SANDBOX_MAIN_READONLY=auto` (default) or `true`, the Worker returns `main-ro`
+  so sandboxes read `main/` without writing unreachable orphan objects under `ramas/`.
+- **Stacked PRs (`baseBranch` / `base_ref`).** Pass `--base <parent-branch>` (or let
+  `ci-cache-env.sh` detect the upstream/base branch) so a stacked child PR reads
+  `[own, main, base]` for Turbo/sccache/Go (and `[own, base, main]` for archives),
+  matching CI's automatic GitHub OIDC `base_ref` fallback.
+- **Opt-in shared non-main pool (`SHARED_RAMA_REPOS`).** For trusted private/internal
+  repos whose numeric ID is listed in the Worker's `SHARED_RAMA_REPOS` var, unbound
+  sandboxes and non-main CI runs share one non-main prefix (`ramas/<repoId>/<pool>/`)
+  for Turbo, sccache and Go (`main/` always wins on read; archives stay per-branch;
+  `pull_request_target`, public repos unless `SHARED_RAMA_ALLOW_PUBLIC=true`,
+  branch-bound keys, and keys with `sharedPool: false` are excluded).
+- **Doctor & proactive parity (`ci-cache-check.sh`).** `ci-cache-env.sh` checks CI's
+  uploaded fingerprint and warns concisely on `KEY` mismatches (recording
+  `~/.ci-cache/parity.status`). Run `bash ~/.ci-cache/ci-cache-check.sh [--json] [--strict] [--upload-turbo]`
+  any time to audit session health, live Worker status, static repo lint (`turbo.json`,
+  `.gitignore`, `rust-toolchain.toml`, `GOFLAGS=-trimpath`), live sandbox-vs-CI
+  fingerprint parity, and (with `--upload-turbo`) upload a sanitized Turbo digest for
+  CI miss attribution.
 - **Sourcing renews it.** The session is bound to the branch it was minted
   for and lasts 6 h. `source ~/.ci-cache.env` reruns the script when the
   repo is on another branch than the session's, or the token has less than
@@ -224,8 +252,8 @@ bash ~/.ci-cache/ci-cache-env.sh && source ~/.ci-cache.env
   new token.
 - It needs a branch: on a detached HEAD it fails, unless `CI_CACHE_BRANCH`
   is set.
-- The sandbox's branch **name must equal the PR's head branch**. A
-  `wip/foo` sandbox feeds nothing to a PR from `foo`.
+- Unless the repo opted into `SHARED_RAMA_REPOS`, the sandbox's branch **name must
+  equal the PR's head branch**. A `wip/foo` sandbox feeds nothing to a PR from `foo`.
 
 ## The sandbox → PR flow
 

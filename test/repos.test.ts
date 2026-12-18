@@ -26,7 +26,7 @@ describe("/v1/stats/repos SQL", () => {
     );
   });
 
-  it("branches of every repo, rama (branch) tier only", () => {
+  it("branches of every repo, rama (branch) tier only, with deterministic ORDER BY", () => {
     expect(repoBranchesSql("ci_cache", "24h")).toBe(
       [
         "SELECT blob1 AS repo_id, blob7 AS branch, blob3 AS kind, blob4 AS protocol, blob5 AS result, blob6 AS writer_kind,",
@@ -34,6 +34,7 @@ describe("/v1/stats/repos SQL", () => {
         "FROM ci_cache",
         "WHERE timestamp > NOW() - INTERVAL '24' HOUR AND blob2 = 'rama'",
         "GROUP BY repo_id, branch, kind, protocol, result, writer_kind",
+        "ORDER BY repo_id, branch",
         "LIMIT 10000",
         "FORMAT JSON",
       ].join("\n"),
@@ -67,9 +68,12 @@ describe("/v1/stats/repos shape", () => {
       [
         { repo_id: "7", branch: "feature/bad", kind: "sandbox", protocol: "sccache", result: "write", writer_kind: "sandbox", requests: 25 },
         { repo_id: "7", branch: "feature/bad", kind: "ci", protocol: "sccache", result: "miss", writer_kind: "", requests: 25 },
+        // Unreachable main and no_ci branches must NOT inflate reuseAlerts
+        { repo_id: "7", branch: "main", kind: "sandbox", protocol: "sccache", result: "write", writer_kind: "sandbox", requests: 50 },
+        { repo_id: "7", branch: "feature/wip-no-ci", kind: "sandbox", protocol: "sccache", result: "write", writer_kind: "sandbox", requests: 50 },
         { repo_id: "4242", branch: "feature/ok", kind: "sandbox", protocol: "archive", result: "write", writer_kind: "sandbox", requests: 2 },
       ],
-      { minWrites: 20, knownNames: known },
+      { minWrites: 20, knownNames: known, mainRefs: new Set(["refs/heads/main", "refs/heads/master"]) },
     );
     expect(repos).toEqual([
       {
@@ -77,8 +81,23 @@ describe("/v1/stats/repos shape", () => {
         repo: "acme/widgets",
         lastSeenAt: "2026-11-15T09:30:00.000Z",
         totals: {
-          requests: 12, hits: 6, hitsFromMain: 0, misses: 4, writes: 2,
-          bytesRead: 600, bytesWritten: 50, timeSavedMs: 3000, hitRate: 0.6,
+          requests: 12,
+          hits: 6,
+          hitsFromMain: 0,
+          hitsFromSandbox: 0,
+          hitsFromCiBranch: 0,
+          misses: 4,
+          writes: 2,
+          bytesRead: 600,
+          bytesReadFromSandbox: 0,
+          bytesReadFromMain: 0,
+          bytesReadFromCiBranch: 0,
+          bytesWritten: 50,
+          timeSavedMs: 3000,
+          timeSavedFromSandboxMs: 0,
+          timeSavedFromMainMs: 0,
+          timeSavedFromCiBranchMs: 0,
+          hitRate: 0.6,
         },
         reuseAlerts: 0,
       },

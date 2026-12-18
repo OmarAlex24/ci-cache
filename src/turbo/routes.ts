@@ -17,7 +17,7 @@ import {
 } from "../storage/edge-cache.ts";
 import { getWithFallback, headWithFallback, readResult, tierLayout, type TierLayout } from "../storage/tiers.ts";
 import { putStreaming, writablePrefix } from "../storage/upload.ts";
-import { timer } from "../timing.ts";
+import { nowMs, timer } from "../timing.ts";
 import type { AppEnv } from "../types.ts";
 import type {
   ArtifactInfo,
@@ -199,7 +199,7 @@ export function turboRoutes() {
     }
 
     const session = c.get("session");
-    const serveEdge = (matched: NonNullable<typeof edge>) => {
+    const serveEdge = (matched: NonNullable<typeof edge>, r2Ms = 0) => {
       const edgeMeta = readEdgeMeta(matched.response);
       const durationMs = Number(matched.response.headers.get(META_DURATION) ?? 0);
       recordCacheEvent(c, {
@@ -208,17 +208,29 @@ export function turboRoutes() {
         writerKind: edgeMeta.writerKind,
         bytes: edgeMeta.contentLength,
         durationMs: Number.isFinite(durationMs) ? durationMs : 0,
+        r2Ms,
+        wireBytes: edgeMeta.contentLength,
       });
       return c.body(edgeResponseBody(matched.response), 200, clientHeadersFromEdge(matched.response));
     };
 
-    if (edge && edge.index === 0) return serveEdge(edge);
+    if (edge && edge.index === 0) return serveEdge(edge, 0);
 
     const r2Layout = edge ? { write: layout.write, read: layout.read.slice(0, edge.index) } : layout;
+    const r2Start = nowMs();
     const hit = await getWithFallback(c.env.CACHE, r2Layout, hash, timer(c), waitUntil);
+    const r2Ms = Math.max(0, nowMs() - r2Start);
     if (!hit) {
-      if (edge) return serveEdge(edge);
-      recordCacheEvent(c, { protocol: "turbo", result: "miss", writerKind: "", bytes: 0, durationMs: 0 });
+      if (edge) return serveEdge(edge, r2Ms);
+      recordCacheEvent(c, {
+        protocol: "turbo",
+        result: "miss",
+        writerKind: "",
+        bytes: 0,
+        durationMs: 0,
+        r2Ms,
+        wireBytes: 0,
+      });
       throw notFound();
     }
     discardEdgeResponse(c, edge?.response);
@@ -230,6 +242,8 @@ export function turboRoutes() {
       writerKind,
       bytes: hit.object.size,
       durationMs: Number(meta[META_DURATION] ?? 0),
+      r2Ms,
+      wireBytes: hit.object.size,
     });
     const headers = artifactHeaders(hit.object);
     const body = cacheAndTee(c, hit.prefix + hash, hit.object.body, hit.object.size, headers, { writerKind }, undefined, origin);
@@ -254,7 +268,9 @@ export function turboRoutes() {
     }
 
     const r2Key = prefix + hash;
+    const r2Start = nowMs();
     const object = await timer(c)("r2-put", () => putStreaming(c, r2Key, metadata));
+    const r2Ms = Math.max(0, nowMs() - r2Start);
     invalidateEdgeCache(c, r2Key);
     recordCacheEvent(c, {
       protocol: "turbo",
@@ -262,6 +278,8 @@ export function turboRoutes() {
       writerKind: session.kind,
       bytes: object.size,
       durationMs: Number(duration ?? 0),
+      r2Ms,
+      wireBytes: object.size,
     });
     const url = new URL(c.req.url);
     url.search = "";

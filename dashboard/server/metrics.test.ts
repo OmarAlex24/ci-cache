@@ -5,15 +5,21 @@ import { costsOf, hitSplit, monthly, r2MonthlyUsd, relativeChange, reuseOf, s3Eg
 import { emptyCounters } from "./parse.ts";
 import type { BranchRow } from "./types.ts";
 
-const branch = (sandboxWrites: number, ciHitsOnSandboxObjects: number, reuseAlert = false): BranchRow => ({
+const branch = (
+  sandboxWrites: number,
+  ciHitsOnSandboxObjects: number,
+  reuseAlert = false,
+  extra: Partial<BranchRow> = {},
+): BranchRow => ({
   branch: "b",
   sandboxWrites,
-  ciReads: 0,
-  ciHits: 0,
+  ciReads: Math.max(ciHitsOnSandboxObjects, 1),
+  ciHits: ciHitsOnSandboxObjects,
   ciHitsOnSandboxObjects,
   reuseAlert,
   byProtocol: null,
   fingerprintDiff: null,
+  ...extra,
 });
 
 describe("hitSplit", () => {
@@ -37,18 +43,33 @@ describe("hitSplit", () => {
 });
 
 describe("reuseOf", () => {
-  it("sums branches, counts alerts and caps the rate at 100 %", () => {
+  it("clamps per-branch weighted by sandboxWrites so a multi-run branch never masks a 0%-reuse branch", () => {
+    // b1: 96/100 (clamped=96), b2: 0/40 (clamped=0, alert), b3: 30/10 (clamped=10, NOT 30!)
     const reuse = reuseOf([branch(100, 96), branch(40, 0, true), branch(10, 30)]);
     assert.equal(reuse.sandboxWrites, 150);
     assert.equal(reuse.ciHitsOnSandboxObjects, 126);
     assert.equal(reuse.alerts, 1);
-    assert.equal(reuse.rate, 126 / 150);
+    assert.equal(reuse.rate, (96 + 0 + 10) / 150);
     assert.equal(reuseOf([branch(10, 30)]).rate, 1);
   });
 
-  it("has no rate when sandboxes wrote nothing", () => {
+  it("excludes unreachable_main (main/master) and no_ci (ciReads === 0) from denominator and alerts", () => {
+    const reuse = reuseOf([
+      branch(500, 0, true, { branch: "main", ciReads: 0, reuseStatus: "unreachable_main" }),
+      branch(300, 0, true, { branch: "master", ciReads: 5 }), // even without reuseStatus (legacy Worker)
+      branch(200, 0, true, { branch: "feat/wip", ciReads: 0, reuseStatus: "no_ci" }),
+      branch(100, 80, false, { branch: "feat/real", ciReads: 90, reuseStatus: "ok" }),
+    ]);
+    assert.equal(reuse.sandboxWrites, 100);
+    assert.equal(reuse.ciHitsOnSandboxObjects, 80);
+    assert.equal(reuse.alerts, 0);
+    assert.equal(reuse.rate, 0.8);
+  });
+
+  it("has no rate when eligible sandboxes wrote nothing", () => {
     assert.equal(reuseOf([]).rate, null);
     assert.equal(reuseOf([branch(0, 5)]).rate, null);
+    assert.equal(reuseOf([branch(50, 0, true, { branch: "feat/wip", ciReads: 0 })]).rate, null);
   });
 });
 
