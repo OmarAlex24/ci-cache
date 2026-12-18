@@ -5,13 +5,15 @@
 // for the same branch) downloads it and compares it with its own.
 // The CI session is signed with .dev.vars' SESSION_SECRET: real OIDC only exists in Actions.
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { check, mintSession, ROOT, run, startWorker } from "./lib.mjs";
 
 const ENV_SCRIPT = join(ROOT, "scripts", "ci-cache-env.sh");
+const FP_SCRIPT = join(ROOT, "scripts", "cache-fingerprint.sh");
+const CHECK_SCRIPT = join(ROOT, "scripts", "ci-cache-check.sh");
 const COMPARE = join(ROOT, "setup", "fingerprint-compare.sh");
 const REPO = "acme/e2e-fingerprint";
 const REPO_ID = 555000222;
@@ -210,6 +212,210 @@ try {
     extraEnv: { GOFLAGS: "-trimpath" },
   });
   check(r.warnings.length === 0 && r.output.includes("fingerprint-compare=match"), "without GOCACHEPROG the same GOFLAGS difference is not a warning");
+
+  console.log("11. Turbo/Node node_major KEY mismatch, single-run ci-fingerprint reuse, and sandbox-fingerprint save");
+  const turboBranch = "feature/turbo-node-e2e";
+  const sbTurboToken = await mintSession({ repoId: REPO_ID, repo: REPO, tier: "rama", branch: turboBranch, kind: "sandbox" });
+  const sbTurboFp = [
+    "== machine",
+    "arch:         x86_64",
+    "== node",
+    "node:         v24.1.0",
+    "node_major:   v24",
+    "pm_major:     pnpm@9",
+    "turbo.json:   present",
+    "turbo:        2.11.10",
+    "== turbo_env",
+    "PUBLIC_MODE:  dev",
+    "== variables that go into the keys",
+    "TURBO_ENV_MODE=loose",
+    "",
+  ].join("\n");
+  const ciTurboFp = [
+    "== machine",
+    "arch:         x86_64",
+    "== node",
+    "node:         v22.14.0",
+    "node_major:   v22",
+    "pm_major:     pnpm@10",
+    "turbo.json:   present",
+    "turbo:        (not installed)",
+    "== turbo_env",
+    "PUBLIC_MODE:  prod",
+    "== variables that go into the keys",
+    "TURBO_ENV_MODE=strict",
+    "",
+  ].join("\n");
+  const putTurbo = await fetch(`${worker.url}/v1/fingerprint`, {
+    method: "PUT",
+    body: sbTurboFp,
+    headers: { authorization: `Bearer ${sbTurboToken}` },
+  });
+  check(putTurbo.status === 204, "stored sandbox Turbo fingerprint");
+  const reuseDir = join(work, "turbo-reuse");
+  mkdirSync(join(reuseDir, "ci-cache"), { recursive: true });
+  writeFileSync(join(reuseDir, "ci-cache", "ci-fingerprint.txt"), ciTurboFp);
+  writeFileSync(join(reuseDir, "summary"), "");
+  writeFileSync(join(reuseDir, "output"), "");
+  // A fake scripts dir whose cache-fingerprint.sh fails if invoked: proves reuse of ci-fingerprint.txt!
+  const fakeScripts = join(work, "fake-scripts");
+  mkdirSync(fakeScripts);
+  writeFileSync(join(fakeScripts, "cache-fingerprint.sh"), "#!/usr/bin/env bash\necho SHOULD_NOT_RUN >&2\nexit 99\n");
+  chmodSync(join(fakeScripts, "cache-fingerprint.sh"), 0o755);
+  writeFileSync(join(fakeScripts, "fingerprint-diff.sh"), readFileSync(join(ROOT, "scripts", "fingerprint-diff.sh")));
+  chmodSync(join(fakeScripts, "fingerprint-diff.sh"), 0o755);
+  const ciTurboToken = await mintSession({ repoId: REPO_ID, repo: REPO, tier: "rama", branch: turboBranch, kind: "ci" });
+  const reuseRun = await run("bash", [COMPARE], {
+    cwd: checkout,
+    env: {
+      ...base,
+      CI_CACHE_URL: worker.url,
+      CI_CACHE_TOKEN: ciTurboToken,
+      CI_CACHE_SCRIPTS: fakeScripts,
+      INPUT_TIER: "rama",
+      INPUT_BRANCH: turboBranch,
+      GITHUB_STEP_SUMMARY: join(reuseDir, "summary"),
+      GITHUB_OUTPUT: join(reuseDir, "output"),
+      RUNNER_TEMP: reuseDir,
+    },
+  });
+  const reuseWarnings = reuseRun.stdout.split("\n").filter((l) => l.startsWith("::warning"));
+  check(reuseRun.code === 0, "compare step reuses pre-generated ci-fingerprint.txt without calling cache-fingerprint.sh");
+  check(
+    reuseWarnings.some((w) => w.includes("node_major: sandbox=v24 ci=v22")) &&
+      reuseWarnings.some((w) => w.includes("pm_major: sandbox=pnpm@9 ci=pnpm@10")) &&
+      reuseWarnings.some((w) => w.includes("PUBLIC_MODE: sandbox=dev ci=prod")) &&
+      reuseWarnings.some((w) => w.includes("TURBO_ENV_MODE: sandbox=loose ci=strict")),
+    `warns on Turbo KEY mismatches (got ${JSON.stringify(reuseWarnings)})`,
+  );
+  check(!reuseWarnings.some((w) => w.includes("turbo:")), "pre-install CI turbo=(not installed) is check, not KEY warning");
+  check(readFileSync(join(reuseDir, "output"), "utf8").includes("fingerprint-compare=mismatch"), "output is mismatch");
+  check(
+    existsSync(join(reuseDir, "ci-cache", "sandbox-fingerprint.txt")) &&
+      readFileSync(join(reuseDir, "ci-cache", "sandbox-fingerprint.txt"), "utf8").includes("node_major:   v24"),
+    "saves downloaded sandbox-fingerprint.txt for report.sh drift check",
+  );
+
+  console.log("12. proactive sandbox parity warning (ci-cache-env.sh) and ci-cache-check.sh doctor");
+  const parityHome = join(work, "parity-home");
+  mkdirSync(parityHome);
+  // Upload a CI fingerprint with a different node_major + hostile ANSI escape sequence on BRANCH.
+  const ciAnsiToken = await mintSession({ repoId: REPO_ID, repo: REPO, tier: "rama", branch: BRANCH, kind: "ci" });
+  const ciHostileNode = [
+    "== machine",
+    "arch:         x86_64",
+    "== node",
+    "node:         v99.0.0",
+    "node_major:   \x1b[31mv99\x1b[0m",
+    "turbo.json:   present",
+    "turbo:        2.11.10",
+    "",
+  ].join("\n");
+  await fetch(`${worker.url}/v1/fingerprint`, {
+    method: "PUT",
+    body: ciHostileNode,
+    headers: { authorization: `Bearer ${ciAnsiToken}` },
+  });
+  const parityRun = await run("bash", [ENV_SCRIPT, checkout], {
+    cwd: checkout,
+    env: { ...base, HOME: parityHome, CI_CACHE_URL: worker.url, CI_CACHE_SANDBOX_KEY: key },
+  });
+  check(parityRun.code === 0, "ci-cache-env.sh exits 0 even with parity mismatch");
+  check(
+    parityRun.stderr.includes("cache key mismatch") &&
+      parityRun.stderr.includes("KEY node/node_major:") &&
+      parityRun.stderr.includes("ci=v99") &&
+      parityRun.stderr.includes("ci-cache-check.sh"),
+    `stderr warns concisely about KEY mismatch (got ${JSON.stringify(parityRun.stderr)})`,
+  );
+  check(!parityRun.stderr.includes("\x1b["), "ANSI escape sequences are stripped from stderr parity warning");
+  check(!parityRun.stderr.includes(worker.url) && !parityRun.stderr.includes(key), "parity warning leaks no URL or key");
+  const parityStatusPath = join(parityHome, ".ci-cache", "parity.status");
+  check(existsSync(parityStatusPath) && (statSync(parityStatusPath).mode & 0o777) === 0o600, "writes ~/.ci-cache/parity.status mode 600");
+  const parityStatus = readFileSync(parityStatusPath, "utf8");
+  check(
+    parityStatus.includes("status=mismatch") && parityStatus.includes("KEY node/node_major:") && !parityStatus.includes("\x1b["),
+    "parity.status records sanitized mismatch",
+  );
+
+  // Run ci-cache-check.sh --json --strict against the mismatch -> exit 1 + valid JSON + no secrets.
+  const docStrictFail = await run("bash", [CHECK_SCRIPT, checkout, "--json", "--strict"], {
+    cwd: checkout,
+    env: { ...base, HOME: parityHome },
+  });
+  check(docStrictFail.code === 1, "ci-cache-check.sh --strict exits 1 on KEY mismatch");
+  check(!docStrictFail.stdout.includes(worker.url) && !docStrictFail.stdout.includes(key), "doctor JSON never prints Worker URL or key");
+  const docJson = JSON.parse(docStrictFail.stdout);
+  check(
+    docJson.ok === false &&
+      docJson.session.ok === true &&
+      docJson.session.probeStatus === 200 &&
+      docJson.parity.status === "mismatch" &&
+      docJson.parity.source === "branch" &&
+      docJson.parity.keys >= 1 &&
+      docJson.parity.differences.some((d) => d.class === "KEY" && d.item === "node|node_major" && d.hint.length > 0),
+    "doctor JSON reports healthy session, live worker probe 200, and KEY mismatch with hint",
+  );
+
+  // Upload matching CI fingerprint -> doctor --strict exits 0!
+  const ownFp = (await run("bash", [FP_SCRIPT], { cwd: checkout, env: { ...base, HOME: parityHome } })).stdout;
+  await fetch(`${worker.url}/v1/fingerprint`, {
+    method: "PUT",
+    body: ownFp,
+    headers: { authorization: `Bearer ${ciAnsiToken}` },
+  });
+  const docStrictOk = await run("bash", [CHECK_SCRIPT, checkout, "--json", "--strict"], {
+    cwd: checkout,
+    env: { ...base, HOME: parityHome },
+  });
+  const docOkJson = JSON.parse(docStrictOk.stdout);
+  check(docStrictOk.code === 0 && docOkJson.ok === true && docOkJson.parity.status === "match" && docOkJson.parity.keys === 0, "ci-cache-check.sh --strict exits 0 when sandbox matches CI");
+
+  console.log("13. cache-fingerprint.sh never triggers rustup download on missing pin and handles stderr warnings in v()");
+  const pinDir = join(work, "rust-pin-test");
+  const pinBin = join(pinDir, "bin");
+  const pinRustupHome = join(pinDir, "rustup");
+  mkdirSync(pinBin, { recursive: true });
+  mkdirSync(join(pinRustupHome, "toolchains"), { recursive: true });
+  writeFileSync(join(pinDir, "rust-toolchain.toml"), '[toolchain]\nchannel = "1.75.0"\n');
+  const sentinel = join(pinDir, "proxy-invoked");
+  writeFileSync(join(pinBin, "rustup"), `#!/usr/bin/env bash\n[ "$1" = "show" ] && [ "$2" = "home" ] && echo "${pinRustupHome}" && exit 0\necho BAD_RUSTUP >&2; exit 99\n`);
+  writeFileSync(join(pinBin, "rustc"), `#!/usr/bin/env bash\ntouch "${sentinel}"\necho "should never run" >&2\nexit 99\n`);
+  writeFileSync(join(pinBin, "cargo"), `#!/usr/bin/env bash\ntouch "${sentinel}"\nexit 99\n`);
+  // Stub node printing noisy warning to stderr before clean version on stdout.
+  writeFileSync(join(pinBin, "node"), `#!/usr/bin/env bash\nif [ "$1" = "-v" ]; then echo "WARNING: noisy stderr" >&2; echo "v24.3.0"; exit 0; fi\nexec "${process.execPath}" "$@"\n`);
+  for (const b of ["rustup", "rustc", "cargo", "node"]) chmodSync(join(pinBin, b), 0o755);
+
+  const pinMissingOut = await run("bash", [FP_SCRIPT], {
+    cwd: pinDir,
+    env: { ...base, PATH: `${pinBin}:${base.PATH}`, RUSTUP_HOME: pinRustupHome },
+  });
+  check(!existsSync(sentinel), "unfulfilled rust-toolchain.toml pin never invokes rustup rustc/cargo proxy");
+  check(
+    pinMissingOut.stdout.includes("rustc:        (not installed: rust-toolchain.toml pin missing)") &&
+      pinMissingOut.stdout.includes("node:         v24.3.0") &&
+      pinMissingOut.stdout.includes("node_major:   v24"),
+    "reports missing rust-toolchain.toml pin cleanly and ignores stderr warnings in v()",
+  );
+
+  // Now install the pinned toolchain under toolchains/ -> invokes toolchain binary directly without proxy!
+  const tcBin = join(pinRustupHome, "toolchains", "1.75.0-x86_64-unknown-linux-gnu", "bin");
+  mkdirSync(tcBin, { recursive: true });
+  writeFileSync(join(tcBin, "rustc"), '#!/usr/bin/env bash\nif [ "$1" = "-V" ]; then echo "rustc 1.75.0 (test)"; else echo "host: x86_64-unknown-linux-gnu"; fi\n');
+  writeFileSync(join(tcBin, "cargo"), '#!/usr/bin/env bash\necho "cargo 1.75.0 (test)"\n');
+  chmodSync(join(tcBin, "rustc"), 0o755);
+  chmodSync(join(tcBin, "cargo"), 0o755);
+  const pinInstalledOut = await run("bash", [FP_SCRIPT], {
+    cwd: pinDir,
+    env: { ...base, PATH: `${pinBin}:${base.PATH}`, RUSTUP_HOME: pinRustupHome },
+  });
+  check(!existsSync(sentinel), "fulfilled rust-toolchain.toml pin invokes installed toolchain binary directly (bypasses proxy)");
+  check(
+    pinInstalledOut.stdout.includes("rustc:        rustc 1.75.0 (test)") &&
+      pinInstalledOut.stdout.includes("host:         x86_64-unknown-linux-gnu") &&
+      pinInstalledOut.stdout.includes("cargo:        cargo 1.75.0 (test)"),
+    "reports exact rustc, host, and cargo when pinned toolchain is installed",
+  );
 
   console.log("e2e fingerprint: OK");
 } catch (error) {

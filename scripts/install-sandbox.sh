@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Installs ci-cache's sandbox side into ~/.ci-cache/ on any machine where an agent builds:
 # ci-cache-env.sh (the session and the exports), ci-cache-hook.sh (BASH_ENV for agent
-# shells), cache-fingerprint.sh (uploaded after each session so CI can compare it), the
-# zero-dependency archive CLI and its library and, with --rust, the sccache installer,
-# and with --go, the ci-cache-go installer, which it then runs.
+# shells), cache-fingerprint.sh (uploaded after each session so CI can compare it),
+# fingerprint-diff.sh (used for proactive sandbox-vs-CI parity warnings), ci-cache-check.sh
+# (the `ci-cache doctor` CLI), the zero-dependency archive CLI and its library and, with
+# --rust, the sccache installer, and with --go, the ci-cache-go installer, which it then runs.
 # Every file is checked against the SHA-256 below before anything is installed.
 #
 #   ref=<commit SHA of OmarAlex24/ci-cache>   # pin a full SHA (or, later, a release tag)
@@ -32,9 +33,11 @@ set -euo pipefail
 # SHA-256 of each file at the same commit as this script. `pnpm lint:sh` runs --check-sums,
 # so a change to one of these files has to update its line here in the same commit.
 SUMS='
-5af76f7d4cf850aefedfe1edbab7b0c9f0e0b453af8c6ec4e2f6d905e2676d21  scripts/ci-cache-env.sh
+cac090f9bd8fee874f0e88220b5d0bb9d9a8b29b5f4be1f0973fcd98bc065bdd  scripts/ci-cache-env.sh
 ec4f6e90bf4edaeb8fe549c8ffe5c21c082d7f682b7ac2c75651b797478d8343  scripts/ci-cache-hook.sh
-c331cf39d1fa1020f03385d8bb19ea6ff86efcd5fa75786409c4ab0d73e35f4f  scripts/cache-fingerprint.sh
+bf9e3585be160126551dfaed6664097b880e7008a55de8ffaf67612407755088  scripts/cache-fingerprint.sh
+f9ffd23898a531eda3c6417680cc99a785aabe223d91e203fa12042d3d3b27dd  scripts/fingerprint-diff.sh
+8816b49aec5a0a4dc040f98d5b5170f73a801e634214874b655101bb2b4a9a41  scripts/ci-cache-check.sh
 be637eacfaca83efff537b10772c4108cf2147cd1ccb60072d8e2167d99469c6  scripts/ci-cache-archive.mjs
 dbb6c66c46dcc13817023aac5ec07aff82de2318d38b8c442106c916c92319ec  cache/lib/action.mjs
 3477dae0bc8f2d3d5604a466a20fc0f5eede67855f5032597960a4cf4bef125d  cache/lib/client.mjs
@@ -120,6 +123,8 @@ fetch() { # <path in the repo> <name in $tmp> (the name may keep a directory sha
 fetch scripts/ci-cache-env.sh ci-cache-env.sh
 fetch scripts/ci-cache-hook.sh ci-cache-hook.sh
 fetch scripts/cache-fingerprint.sh cache-fingerprint.sh
+fetch scripts/fingerprint-diff.sh fingerprint-diff.sh
+fetch scripts/ci-cache-check.sh ci-cache-check.sh
 fetch scripts/ci-cache-archive.mjs scripts/ci-cache-archive.mjs
 for lib in action client format roots transfer; do
   fetch "cache/lib/$lib.mjs" "cache/lib/$lib.mjs"
@@ -129,7 +134,7 @@ if $go; then fetch skill/ci-cache/templates/sandbox-install-gocache.sh install-g
 
 mkdir -p "$dest"
 installed=""
-for name in ci-cache-env.sh ci-cache-hook.sh cache-fingerprint.sh scripts/ci-cache-archive.mjs cache/lib/action.mjs cache/lib/client.mjs cache/lib/format.mjs cache/lib/roots.mjs cache/lib/transfer.mjs install-sccache.sh install-gocache.sh; do
+for name in ci-cache-env.sh ci-cache-hook.sh cache-fingerprint.sh fingerprint-diff.sh ci-cache-check.sh scripts/ci-cache-archive.mjs cache/lib/action.mjs cache/lib/client.mjs cache/lib/format.mjs cache/lib/roots.mjs cache/lib/transfer.mjs install-sccache.sh install-gocache.sh; do
   [[ -f $tmp/$name ]] || continue
   mkdir -p "$dest/$(dirname "$name")"
   install -m 0755 "$tmp/$name" "$dest/$name"
