@@ -32,12 +32,12 @@ set -euo pipefail
 # SHA-256 of each file at the same commit as this script. `pnpm lint:sh` runs --check-sums,
 # so a change to one of these files has to update its line here in the same commit.
 SUMS='
-8602d152aadab8fd0547dc38047f6a77cbc722536193ff39ab9a5a6f088f043a  scripts/ci-cache-env.sh
-03a06b99487c5735476e9bc0af8465e4a511c115d38b0984d8d2495ebb25dfb5  scripts/ci-cache-hook.sh
+5af76f7d4cf850aefedfe1edbab7b0c9f0e0b453af8c6ec4e2f6d905e2676d21  scripts/ci-cache-env.sh
+ec4f6e90bf4edaeb8fe549c8ffe5c21c082d7f682b7ac2c75651b797478d8343  scripts/ci-cache-hook.sh
 c331cf39d1fa1020f03385d8bb19ea6ff86efcd5fa75786409c4ab0d73e35f4f  scripts/cache-fingerprint.sh
 be637eacfaca83efff537b10772c4108cf2147cd1ccb60072d8e2167d99469c6  scripts/ci-cache-archive.mjs
 dbb6c66c46dcc13817023aac5ec07aff82de2318d38b8c442106c916c92319ec  cache/lib/action.mjs
-2e16757568110b66ee708dc12e5a8d2f8c094a32d353dbfb091aa06bcfa96c2b  cache/lib/client.mjs
+3477dae0bc8f2d3d5604a466a20fc0f5eede67855f5032597960a4cf4bef125d  cache/lib/client.mjs
 6bbd5dd7cff7833885e0ac67014a56e3aa7c148de4eadd8c5b12d377ea76137a  cache/lib/format.mjs
 c2a81676b678cf8cb632c9b13f4edd9e9640a15114287182d61cb3b26febd7f9  cache/lib/roots.mjs
 de24d7d09bb13922170288d2fc54b68f8423aff8c94dbb1754ee439d680bd8eb  cache/lib/transfer.mjs

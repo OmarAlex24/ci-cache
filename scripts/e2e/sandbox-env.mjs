@@ -2,7 +2,8 @@
 // Tests scripts/ci-cache-env.sh against `wrangler dev` with a test sandbox key
 // (generated here and passed to the Worker with --var SANDBOX_KEYS).
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -204,7 +205,241 @@ try {
   r = await sandboxEnv({ dir: repoDir, home, extraEnv: { CI_CACHE_SANDBOX_KEY: boundKey, CI_CACHE_BRANCH: "agent/fix-1" } });
   check(r.code === 0 && claims(r.loaded.TURBO_TOKEN).branch === "agent/fix-1" && claims(r.loaded.TURBO_TOKEN).tier === "rama", "a matching branch gets a rama session");
   r = await sandboxEnv({ dir: repoDir, home, extraEnv: { CI_CACHE_SANDBOX_KEY: boundKey, CI_CACHE_BRANCH: "main" } });
-  check(r.code !== 0 && r.output.includes("answered 403") && !r.output.includes(boundKey), "another branch fails loudly with the 403, without printing the key");
+  check(r.code === 3 && r.output.includes("answered 403") && !r.output.includes(boundKey), "another branch fails loudly with 403 (exit 3, no backoff), without printing the key");
+
+  console.log("9. subdirectory canonicalization, per-checkout env file, and per-checkout sccache UDS");
+  const subDir = join(repoDir, "packages", "sub");
+  mkdirSync(subDir, { recursive: true });
+  await git("checkout", "-q", "-B", "feature/subdir-uds");
+  const udsHome = join(work, "uds-home");
+  mkdirSync(udsHome);
+  const realRepo = realpathSync(repoDir);
+  const repoHash = createHash("sha256").update(realRepo).digest("hex");
+  r = await sandboxEnv({ dir: subDir, home: udsHome, extraEnv: { SCCACHE_SERVER_PORT: "" } });
+  check(r.code === 0, "invoking from a subdirectory exits 0");
+  const perCheckoutFile = join(udsHome, ".ci-cache", "envs", `${repoHash.slice(0, 16)}.env`);
+  check(existsSync(perCheckoutFile) && (statSync(perCheckoutFile).mode & 0o777) === 0o600, "writes per-checkout env file under ~/.ci-cache/envs/<hash16>.env (mode 600)");
+  check((statSync(join(udsHome, ".ci-cache", "envs")).mode & 0o777) === 0o700, "~/.ci-cache/envs is mode 700");
+  const perCheckoutContent = readFileSync(perCheckoutFile, "utf8");
+  check(perCheckoutContent.includes(`_cce_dir='${realRepo}'`), "canonicalizes _cce_dir to the git toplevel");
+  check(perCheckoutContent.includes(`_cce_gitdir='${join(realRepo, ".git")}'`), "records precomputed _cce_gitdir");
+  check(perCheckoutContent.includes(`_cce_repo='${REPO}'`), "records _cce_repo");
+  if (process.platform === "linux") {
+    const expectedUds = join(udsHome, ".ci-cache", `s-${repoHash.slice(0, 8)}.sock`);
+    check(r.loaded.SCCACHE_SERVER_UDS === expectedUds && expectedUds.length < 108, "exports short per-checkout SCCACHE_SERVER_UDS on Linux");
+  }
+
+  console.log("10. git worktrees isolation and deleted worktree handling");
+  const wtHome = join(work, "wt-home");
+  mkdirSync(wtHome);
+  const wtDir = join(work, "repo-wt");
+  await git("checkout", "-q", "main");
+  await git("worktree", "add", "-q", "-b", "feat/worktree", wtDir);
+  const realWt = realpathSync(wtDir);
+  const wtHash = createHash("sha256").update(realWt).digest("hex");
+  // Main checkout writes ~/.ci-cache.env (branch main) and envs/<hashMain>.env.
+  r = await sandboxEnv({ dir: repoDir, home: wtHome, extraEnv: { SCCACHE_SERVER_PORT: "" } });
+  check(r.code === 0 && claims(r.loaded.TURBO_TOKEN).branch === "main", "main checkout gets branch main");
+  const mainEnvBefore = readFileSync(join(wtHome, ".ci-cache.env"), "utf8");
+  // Start a sibling sccache server on main's UDS (if sccache is available on Linux) to prove worktree renewal doesn't kill it.
+  let mainUdsStarted = false;
+  if (process.platform === "linux" && r.loaded.SCCACHE_SERVER_UDS) {
+    const started = await run("sccache", ["--start-server"], { env: { PATH: process.env.PATH, HOME: wtHome, SCCACHE_SERVER_UDS: r.loaded.SCCACHE_SERVER_UDS } });
+    mainUdsStarted = started.code === 0;
+  }
+  // Sourcing ~/.ci-cache.env from the sibling worktree redirects to feat/worktree's own env file!
+  const wtSource = await run(
+    "bash",
+    ["-eu", "-c", `. "${join(wtHome, ".ci-cache.env")}"; echo "tok=$TURBO_TOKEN uds=\${SCCACHE_SERVER_UDS:-}"`],
+    { cwd: wtDir, env: { PATH: process.env.PATH, HOME: wtHome, CI_CACHE_SANDBOX_KEY: key } },
+  );
+  const wtMatch = /tok=(\S+) uds=(\S*)/.exec(wtSource.stdout) ?? [];
+  check(wtSource.code === 0 && claims(wtMatch[1] ?? "").branch === "feat/worktree", "sourcing ~/.ci-cache.env in sibling worktree gets feat/worktree, never main");
+  check(readFileSync(join(wtHome, ".ci-cache.env"), "utf8") === mainEnvBefore, "sibling worktree does not overwrite main's ~/.ci-cache.env");
+  check(existsSync(join(wtHome, ".ci-cache", "envs", `${wtHash.slice(0, 16)}.env`)), "sibling worktree writes its own per-checkout env file");
+  if (process.platform === "linux") {
+    check(wtMatch[2] && wtMatch[2] !== r.loaded.SCCACHE_SERVER_UDS, "sibling worktree gets its own distinct SCCACHE_SERVER_UDS");
+    if (mainUdsStarted) {
+      const alive = await run("sccache", ["--show-stats"], { env: { PATH: process.env.PATH, HOME: wtHome, SCCACHE_SERVER_UDS: r.loaded.SCCACHE_SERVER_UDS } });
+      check(alive.code === 0, "worktree renewal does not stop main checkout's sccache daemon");
+      await run("sccache", ["--stop-server"], { env: { PATH: process.env.PATH, HOME: wtHome, SCCACHE_SERVER_UDS: r.loaded.SCCACHE_SERVER_UDS } });
+    }
+    if (wtMatch[2]) await run("sccache", ["--stop-server"], { env: { PATH: process.env.PATH, HOME: wtHome, SCCACHE_SERVER_UDS: wtMatch[2] } });
+  }
+  // Deleted worktree does not loop or fail renewal.
+  const wtEnvFile = join(wtHome, ".ci-cache", "envs", `${wtHash.slice(0, 16)}.env`);
+  await git("worktree", "remove", "--force", wtDir);
+  const deletedOut = await run(
+    "bash",
+    [
+      "-eu",
+      "-c",
+      `export TURBO_TOKEN=stale RUSTC_WRAPPER=sccache _CI_CACHE_SET_RUSTC_WRAPPER=1 CARGO_INCREMENTAL=0 _CI_CACHE_SET_CARGO_INCREMENTAL=1; rc=0; . "${wtEnvFile}" || rc=$?; echo "rc=$rc tok=\${TURBO_TOKEN:-} rw=\${RUSTC_WRAPPER:-} ci=\${CARGO_INCREMENTAL:-} left=\${_cce_dir:-}"`,
+    ],
+    { cwd: work, env: { PATH: process.env.PATH, HOME: wtHome, CI_CACHE_SANDBOX_KEY: key } },
+  );
+  check(
+    deletedOut.code === 0 && deletedOut.stdout.trim() === "rc=0 tok= rw= ci= left=",
+    `deleted worktree clears managed vars cleanly with rc=0 (got ${JSON.stringify(deletedOut.stdout.trim())})`,
+  );
+
+  console.log("11. detached HEAD clears session and managed vars cleanly");
+  await git("checkout", "-q", "-B", "feature/will-detach");
+  const detEnv = join(work, "det.env");
+  r = await sandboxEnv({ dir: repoDir, home, extraEnv: { CI_CACHE_ENV_FILE: detEnv } });
+  check(r.code === 0, "fresh session before detach");
+  await git("checkout", "-q", "--detach", "HEAD");
+  const detManaged = await run(
+    "bash",
+    [
+      "-eu",
+      "-c",
+      `export TURBO_TOKEN=stale RUSTC_WRAPPER=sccache _CI_CACHE_SET_RUSTC_WRAPPER=1 CARGO_INCREMENTAL=0 _CI_CACHE_SET_CARGO_INCREMENTAL=1; rc=0; . "${detEnv}" || rc=$?; echo "rc=$rc tok=\${TURBO_TOKEN:-} rw=\${RUSTC_WRAPPER:-} ci=\${CARGO_INCREMENTAL:-}"`,
+    ],
+    { cwd: work, env: { PATH: process.env.PATH, HOME: home, CI_CACHE_SANDBOX_KEY: key } },
+  );
+  check(detManaged.code === 0 && detManaged.stdout.trim() === "rc=0 tok= rw= ci=", "detached HEAD unsets token and managed RUSTC_WRAPPER/CARGO_INCREMENTAL with rc=0");
+  const detCustom = await run(
+    "bash",
+    [
+      "-eu",
+      "-c",
+      `export TURBO_TOKEN=stale RUSTC_WRAPPER=/custom/wrap; rc=0; . "${detEnv}" || rc=$?; echo "rc=$rc tok=\${TURBO_TOKEN:-} rw=\${RUSTC_WRAPPER:-}"`,
+    ],
+    { cwd: work, env: { PATH: process.env.PATH, HOME: home, CI_CACHE_SANDBOX_KEY: key } },
+  );
+  check(detCustom.code === 0 && detCustom.stdout.trim() === "rc=0 tok= rw=/custom/wrap", "detached HEAD preserves user-set RUSTC_WRAPPER");
+
+  console.log("12. @{push} remote branch resolution");
+  const bareDir = join(work, "bare.git");
+  await run("git", ["init", "-q", "--bare", bareDir]);
+  const pushRepo = join(work, "push-repo");
+  mkdirSync(pushRepo);
+  const pgit = (...args) => run("git", ["-C", pushRepo, ...args]);
+  await pgit("init", "-q", "-b", "main");
+  await pgit("-c", "user.email=e2e@local", "-c", "user.name=e2e", "commit", "-q", "--allow-empty", "-m", "x");
+  await pgit("remote", "add", "origin", bareDir);
+  await pgit("push", "-q", "-u", "origin", "main");
+  await pgit("checkout", "-q", "-b", "local-wip");
+  await pgit("push", "-q", "origin", "local-wip:refs/heads/feat/pr-head");
+  await pgit("config", "push.default", "upstream");
+  await pgit("branch", "--set-upstream-to=origin/feat/pr-head");
+  const pushEnvFile = join(work, "push.env");
+  r = await sandboxEnv({ dir: pushRepo, home, extraEnv: { CI_CACHE_ENV_FILE: pushEnvFile } });
+  check(r.code === 0 && claims(r.loaded.TURBO_TOKEN).branch === "feat/pr-head", "@{push} resolves to feat/pr-head when local branch pushes to a different PR branch");
+  const pushResrc = await run("bash", ["-eu", "-c", `. "${pushEnvFile}"; echo "ok"`], {
+    cwd: pushRepo,
+    env: { PATH: process.env.PATH, HOME: home, CI_CACHE_SANDBOX_KEY: key },
+  });
+  check(pushResrc.code === 0 && pushResrc.stderr === "", "re-sourcing on local-wip does not spuriously renew");
+  // When @{push} points to origin/main, must NOT use main!
+  await pgit("branch", "--set-upstream-to=origin/main");
+  r = await sandboxEnv({ dir: pushRepo, home, extraEnv: { CI_CACHE_ENV_FILE: pushEnvFile } });
+  check(r.code === 0 && claims(r.loaded.TURBO_TOKEN).branch === "local-wip", "@{push} pointing to origin/main is ignored (keeps local-wip)");
+
+  console.log("13. per-repo sandbox key lookup and repo-origin mismatch guard");
+  await git("checkout", "-q", "feature/sandbox-e2e");
+  await git("remote", "add", "origin", "https://GitHub.com/ACME/E2E-Sandbox.git");
+  const perRepoEnv = join(work, "per-repo.env");
+  r = await sandboxEnv({
+    dir: repoDir,
+    home,
+    extraEnv: { CI_CACHE_ENV_FILE: perRepoEnv, CI_CACHE_SANDBOX_KEY: "sk_wrong_fallback", CI_CACHE_SANDBOX_KEY_E2E_SANDBOX: key },
+  });
+  check(r.code === 0 && claims(r.loaded.TURBO_TOKEN).repo === REPO, "per-repo CI_CACHE_SANDBOX_KEY_<REPO> wins over generic fallback and matches case-insensitively");
+  const perRepoBefore = readFileSync(perRepoEnv, "utf8");
+  await git("remote", "set-url", "origin", "git@github.com:other-org/wrong-repo.git");
+  r = await sandboxEnv({ dir: repoDir, home, extraEnv: { CI_CACHE_ENV_FILE: perRepoEnv } });
+  check(r.code === 3 && r.output.includes("does not match sandbox key repo"), "origin mismatch fails loudly with exit 3");
+  check(readFileSync(perRepoEnv, "utf8") === perRepoBefore, "origin mismatch does not overwrite existing env file");
+  await git("remote", "remove", "origin");
+
+  console.log("14. main-ro client pre-positioning, X-Ci-Cache-Ro-Capable, CI_CACHE_BASE_BRANCH, and decoupled fingerprint");
+  let mockTier = "main-ro";
+  let lastSessionReq = null;
+  let mockFpCalls = 0;
+  const mockServer = createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      const bodyText = Buffer.concat(chunks).toString("utf8");
+      if (req.method === "POST" && req.url === "/v1/session") {
+        lastSessionReq = { headers: req.headers, body: JSON.parse(bodyText) };
+        const exp = Math.floor(Date.now() / 1000) + 3600;
+        const payload = Buffer.from(JSON.stringify({ v: 1, repoId: REPO_ID, repo: REPO, tier: mockTier, branch: lastSessionReq.body.branch, kind: "sandbox", exp })).toString("base64url");
+        res.writeHead(200, { "content-type": "application/json" }).end(
+          JSON.stringify({
+            token: `${payload}.${"a".repeat(43)}`,
+            expiresAt: new Date(exp * 1000).toISOString(),
+            repoId: REPO_ID,
+            repo: REPO,
+            tier: mockTier,
+            branch: lastSessionReq.body.branch,
+            kind: "sandbox",
+          }),
+        );
+        return;
+      }
+      if (req.method === "PUT" && req.url === "/v1/fingerprint") {
+        mockFpCalls += 1;
+        res.writeHead(204).end();
+        return;
+      }
+      res.writeHead(404).end();
+    });
+  });
+  await new Promise((resolve) => mockServer.listen(0, "127.0.0.1", resolve));
+  const mockUrl = `http://127.0.0.1:${mockServer.address().port}`;
+  try {
+    const roEnv = join(work, "ro.env");
+    r = await sandboxEnv({
+      dir: repoDir,
+      home,
+      extraEnv: { CI_CACHE_URL: mockUrl, CI_CACHE_ENV_FILE: roEnv, CI_CACHE_BASE_BRANCH: "main" },
+    });
+    check(r.code === 0, "main-ro session exits 0");
+    check(lastSessionReq?.headers["x-ci-cache-ro-capable"] === "1", "sends X-Ci-Cache-Ro-Capable: 1 header");
+    check(lastSessionReq?.body?.baseBranch === "main", "includes baseBranch in POST /v1/session body");
+    check(mockFpCalls === 0, "skips upload_fingerprint on main-ro");
+    check(
+      r.loaded.TURBO_CACHE === "local:rw,remote:r" && r.loaded.CI_CACHE_GO_READONLY === "1" && r.loaded.SCCACHE_WEBDAV_RW_MODE === "READ_ONLY",
+      "exports TURBO_CACHE, CI_CACHE_GO_READONLY=1, and SCCACHE_WEBDAV_RW_MODE=READ_ONLY on main-ro",
+    );
+    // Respects user-preset TURBO_CACHE on main-ro.
+    const customRo = await run("bash", ["-eu", "-c", `export TURBO_CACHE=local:rw; . "${roEnv}"; echo "tc=$TURBO_CACHE mg=\${_CI_CACHE_MANAGED_TURBO_CACHE:-}"`], {
+      cwd: work,
+      env: { PATH: process.env.PATH, HOME: home },
+    });
+    check(customRo.code === 0 && customRo.stdout.trim() === "tc=local:rw mg=", "does not overwrite user-set TURBO_CACHE on main-ro");
+    // Switching back to writable rama clears read-only vars and managed TURBO_CACHE.
+    mockTier = "rama";
+    const rwEnv = join(work, "rw.env");
+    r = await sandboxEnv({ dir: repoDir, home, extraEnv: { CI_CACHE_URL: mockUrl, CI_CACHE_ENV_FILE: rwEnv } });
+    check(r.code === 0 && mockFpCalls === 1, "rama session uploads fingerprint");
+    const transition = await run(
+      "bash",
+      [
+        "-eu",
+        "-c",
+        `. "${roEnv}"; . "${rwEnv}"; echo "tc=\${TURBO_CACHE:-} mg=\${_CI_CACHE_MANAGED_TURBO_CACHE:-} go=\${CI_CACHE_GO_READONLY:-} sc=\${SCCACHE_WEBDAV_RW_MODE:-}"`,
+      ],
+      { cwd: work, env: { PATH: process.env.PATH, HOME: home } },
+    );
+    check(transition.code === 0 && transition.stdout.trim() === "tc= mg= go= sc=", "transitioning from main-ro to rama unsets read-only vars and managed TURBO_CACHE");
+    // Decoupled slow fingerprint under CI_CACHE_RENEWAL_TIMEOUT does not block renewal.
+    const slowFp = join(work, "slow-fp.sh");
+    writeFileSync(slowFp, "#!/usr/bin/env bash\nsleep 4\necho '== machine'\n", { mode: 0o755 });
+    const t0 = Date.now();
+    r = await sandboxEnv({
+      dir: repoDir,
+      home,
+      extraEnv: { CI_CACHE_URL: mockUrl, CI_CACHE_ENV_FILE: rwEnv, CI_CACHE_RENEWAL_TIMEOUT: "2", CI_CACHE_FINGERPRINT_SCRIPT: slowFp },
+    });
+    const elapsed = Date.now() - t0;
+    check(r.code === 0 && elapsed < 1500, `detached fingerprint under renewal timeout finishes fast (${elapsed} ms)`);
+  } finally {
+    await new Promise((resolve) => mockServer.close(resolve));
+  }
 
   console.log("e2e ci-cache-env.sh: OK");
 } catch (error) {

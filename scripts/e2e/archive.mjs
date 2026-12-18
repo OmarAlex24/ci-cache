@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // End-to-end proof for /v1/archive and the zero-dependency sandbox CLI against wrangler dev.
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -199,6 +199,27 @@ try {
     CI_CACHE_URL: "http://127.0.0.1:9",
   });
   check((r.stderr + r.stdout).includes("warning"), "offline save exits 0 with a warning");
+
+  console.log("8. CLI reads per-checkout env file first and ignores expired tokens");
+  const envHome = join(work, "env-home");
+  const envRepo = join(envHome, "repo");
+  mkdirSync(join(envRepo, ".git"), { recursive: true });
+  const realEnvRepo = realpathSync(envRepo);
+  const envHash16 = createHash("sha256").update(realEnvRepo).digest("hex").slice(0, 16);
+  const expiredToken = await mintSession({ repoId: REPO_ID, repo: REPO, tier: "rama", branch: BRANCH, kind: "sandbox", ttlSeconds: -60 });
+  write(join(envHome, ".ci-cache.env"), `export CI_CACHE_URL='${worker.url}'\nexport CI_CACHE_TOKEN='${expiredToken}'\n`);
+  write(join(envHome, ".ci-cache", "envs", `${envHash16}.env`), `_cce_dir='${realEnvRepo}'\nexport CI_CACHE_URL='${worker.url}'\nexport CI_CACHE_TOKEN='${token}'\n`);
+  r = await run(process.execPath, [CLI, "restore", "--key", "linux-small-abc", "--path", "dist", "--workspace", envRepo], {
+    cwd: envRepo,
+    env: { PATH: process.env.PATH, HOME: envHome, RUNNER_TEMP: join(envHome, "runner-temp") },
+  });
+  check(r.code === 0 && r.stdout.includes("restored"), "CLI uses per-checkout env file when ~/.ci-cache.env is expired");
+  write(join(envHome, ".ci-cache", "envs", `${envHash16}.env`), `_cce_dir='${realEnvRepo}'\nexport CI_CACHE_URL='${worker.url}'\nexport CI_CACHE_TOKEN='${expiredToken}'\n`);
+  r = await run(process.execPath, [CLI, "restore", "--key", "linux-small-abc", "--path", "dist", "--workspace", envRepo, "--strict"], {
+    cwd: envRepo,
+    env: { PATH: process.env.PATH, HOME: envHome, RUNNER_TEMP: join(envHome, "runner-temp") },
+  });
+  check(r.code === 1 && r.stderr.includes("no CI_CACHE_TOKEN"), "CLI --strict rejects an expired per-checkout token");
 
   console.log("e2e archive: OK");
 } finally {

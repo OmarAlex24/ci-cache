@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
+import { getSession } from "../cache/lib/client.mjs";
 import { createArchive, extractArchive } from "../cache/lib/format.mjs";
 import { resolveRoots } from "../cache/lib/roots.mjs";
 import { sha256File } from "../cache/lib/transfer.mjs";
@@ -186,6 +188,53 @@ test("rejects a corrupt SHA-256 before extraction", async () => {
     const corrupted = (await sha256File(archivePath)) !== archive.sha256;
     assert.equal(corrupted, true);
     assert.equal(fs.existsSync(path.join(workspace, "file")), false);
+  } finally {
+    fs.rmSync(t, { recursive: true, force: true });
+  }
+});
+
+function fakeToken({ tier = "rama", branch = "feat/a", exp }) {
+  const payload = Buffer.from(JSON.stringify({ v: 1, repoId: 1, repo: "acme/repo", tier, branch, kind: "sandbox", exp })).toString("base64url");
+  return `${payload}.${"a".repeat(43)}`;
+}
+
+test("client.getSession prefers per-checkout env file and rejects expired tokens", async () => {
+  const t = tmp();
+  try {
+    const home = path.join(t, "home");
+    const repo = path.join(t, "repo");
+    const sub = path.join(repo, "packages", "app");
+    fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
+    fs.mkdirSync(sub, { recursive: true });
+    const realRepo = fs.realpathSync(repo);
+    const hash16 = crypto.createHash("sha256").update(realRepo).digest("hex").slice(0, 16);
+    const perCheckout = path.join(home, ".ci-cache", "envs", `${hash16}.env`);
+    const fallback = path.join(home, ".ci-cache.env");
+
+    const now = Math.floor(Date.now() / 1000);
+    const wtToken = fakeToken({ branch: "feat/worktree", exp: now + 3600 });
+    const mainToken = fakeToken({ branch: "main", exp: now + 3600 });
+    const expiredToken = fakeToken({ branch: "feat/expired", exp: now - 60 });
+
+    write(fallback, `_cce_dir='/other/repo'\nexport CI_CACHE_URL='https://cache.example'\nexport CI_CACHE_TOKEN='${mainToken}'\n`);
+    write(perCheckout, `_cce_dir='${realRepo}'\nexport CI_CACHE_URL='https://cache.example'\nexport CI_CACHE_TOKEN='${wtToken}'\n`);
+
+    const fromSub = await getSession({ env: { HOME: home }, cwd: sub });
+    assert.equal(fromSub.branch, "feat/worktree");
+    assert.equal(fromSub.token, wtToken);
+
+    // Expired per-checkout token must NOT fall back to an unrelated checkout's ~/.ci-cache.env.
+    write(perCheckout, `_cce_dir='${realRepo}'\nexport CI_CACHE_URL='https://cache.example'\nexport CI_CACHE_TOKEN='${expiredToken}'\n`);
+    await assert.rejects(getSession({ env: { HOME: home }, cwd: sub }), /no CI_CACHE_TOKEN/u);
+
+    // Without a per-checkout file, falls back to ~/.ci-cache.env when fresh.
+    fs.rmSync(perCheckout);
+    const fromFallback = await getSession({ env: { HOME: home }, cwd: sub });
+    assert.equal(fromFallback.branch, "main");
+
+    // Expired ~/.ci-cache.env and expired env.CI_CACHE_TOKEN are both rejected.
+    write(fallback, `export CI_CACHE_URL='https://cache.example'\nexport CI_CACHE_TOKEN='${expiredToken}'\n`);
+    await assert.rejects(getSession({ env: { HOME: home, CI_CACHE_URL: "https://cache.example", CI_CACHE_TOKEN: expiredToken }, cwd: sub }), /no CI_CACHE_TOKEN/u);
   } finally {
     fs.rmSync(t, { recursive: true, force: true });
   }
