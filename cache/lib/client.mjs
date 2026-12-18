@@ -1,4 +1,5 @@
 // Session acquisition and small HTTP helpers shared by the actions and the sandbox CLI.
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -13,34 +14,93 @@ function stripQuotes(value) {
   return trimmed;
 }
 
-function readSandboxEnv(env = process.env) {
-  const file = env.CI_CACHE_ENV_FILE ?? path.join(env.HOME ?? os.homedir(), ".ci-cache.env");
-  let text;
-  try {
-    text = fs.readFileSync(file, "utf8");
-  } catch {
-    return {};
-  }
-  const out = {};
-  for (const line of text.split("\n")) {
-    const match = /^export\s+(CI_CACHE_URL|CI_CACHE_TOKEN)=(.*)$/u.exec(line.trim());
-    if (match) out[match[1]] = stripQuotes(match[2]);
-  }
-  return out;
-}
-
-export function maskValue(value) {
-  if (value && process.env.GITHUB_ACTIONS === "true") console.log(`::add-mask::${value}`);
-}
-
 function decodeSessionToken(token) {
   try {
     const [payload] = token.split(".");
+    if (!payload) return {};
     const base64 = payload.replaceAll("-", "+").replaceAll("_", "/");
     return JSON.parse(Buffer.from(base64, "base64").toString("utf8"));
   } catch {
     return {};
   }
+}
+
+function isTokenFresh(token, now = Math.floor(Date.now() / 1000)) {
+  if (!token) return false;
+  const claims = decodeSessionToken(token);
+  return typeof claims.exp === "number" && Number.isFinite(claims.exp) && claims.exp > now;
+}
+
+function findGitTopLevel(startDir) {
+  let current;
+  try {
+    current = fs.realpathSync(startDir);
+  } catch {
+    current = path.resolve(startDir);
+  }
+  for (;;) {
+    if (fs.existsSync(path.join(current, ".git"))) {
+      try {
+        return fs.realpathSync(current);
+      } catch {
+        return current;
+      }
+    }
+    const parent = path.dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
+function parseSandboxEnvFile(file) {
+  let text;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch {
+    return null;
+  }
+  const out = {};
+  for (const line of text.split("\n")) {
+    const trimmed = line.trim();
+    const match = /^export\s+(CI_CACHE_URL|CI_CACHE_TOKEN)=(.*)$/u.exec(trimmed);
+    if (match) out[match[1]] = stripQuotes(match[2]);
+    const dirMatch = /^_cce_dir=(.*)$/u.exec(trimmed);
+    if (dirMatch) out._cce_dir = stripQuotes(dirMatch[1]);
+  }
+  return out;
+}
+
+function readSandboxEnv(env = process.env, cwd = process.cwd(), now = Math.floor(Date.now() / 1000)) {
+  const home = env.HOME ?? os.homedir();
+  const sanitize = (parsed) => {
+    if (!parsed) return {};
+    if (isTokenFresh(parsed.CI_CACHE_TOKEN, now)) return parsed;
+    return parsed.CI_CACHE_URL ? { CI_CACHE_URL: parsed.CI_CACHE_URL } : {};
+  };
+  if (env.CI_CACHE_ENV_FILE) {
+    return sanitize(parseSandboxEnvFile(env.CI_CACHE_ENV_FILE));
+  }
+
+  const topLevel = findGitTopLevel(cwd);
+  if (topLevel) {
+    const hash = crypto.createHash("sha256").update(topLevel).digest("hex").slice(0, 16);
+    const perCheckout = path.join(home, ".ci-cache", "envs", `${hash}.env`);
+    const parsed = parseSandboxEnvFile(perCheckout);
+    if (parsed) {
+      if (isTokenFresh(parsed.CI_CACHE_TOKEN, now)) return parsed;
+      const fallback = parseSandboxEnvFile(path.join(home, ".ci-cache.env"));
+      if (fallback && isTokenFresh(fallback.CI_CACHE_TOKEN, now) && (!fallback._cce_dir || fallback._cce_dir === topLevel)) {
+        return fallback;
+      }
+      return sanitize(parsed);
+    }
+  }
+
+  return sanitize(parseSandboxEnvFile(path.join(home, ".ci-cache.env")));
+}
+
+export function maskValue(value) {
+  if (value && process.env.GITHUB_ACTIONS === "true") console.log(`::add-mask::${value}`);
 }
 
 async function responseError(response) {
@@ -74,10 +134,12 @@ export async function apiJson(session, pathName, body, options = {}) {
 }
 
 /** Returns { url, token, tier, branch } without ever logging either sensitive value. */
-export async function getSession({ url = "", audience = "ci-cache", env = process.env } = {}) {
-  const sandboxEnv = readSandboxEnv(env);
+export async function getSession({ url = "", audience = "ci-cache", env = process.env, cwd = process.cwd() } = {}) {
+  const now = Math.floor(Date.now() / 1000);
+  const envToken = isTokenFresh(env.CI_CACHE_TOKEN, now) ? env.CI_CACHE_TOKEN : "";
+  const sandboxEnv = envToken && env.CI_CACHE_URL ? {} : readSandboxEnv(env, cwd, now);
   const cachedUrl = (env.CI_CACHE_URL || sandboxEnv.CI_CACHE_URL || "").replace(/\/$/u, "");
-  const cachedToken = env.CI_CACHE_TOKEN || sandboxEnv.CI_CACHE_TOKEN || "";
+  const cachedToken = envToken || sandboxEnv.CI_CACHE_TOKEN || "";
   if (cachedUrl && cachedToken) {
     maskValue(cachedUrl);
     try {
