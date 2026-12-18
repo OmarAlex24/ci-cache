@@ -432,6 +432,176 @@ try {
     await new Promise((resolve) => mockServer.close(resolve));
   }
 
+  console.log("9. sanitized Turbo digest PUT /v1/fingerprint/turbo and cross-side miss attribution (all 6 causality levels)");
+  let uploadedTurboDigest = null;
+  let turboPutCount = 0;
+  let sandboxDigestToServe = null;
+  const turboServer = createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      if (req.method === "PUT" && req.url === "/v1/fingerprint/turbo") {
+        turboPutCount += 1;
+        uploadedTurboDigest = Buffer.concat(chunks).toString("utf8");
+        return res.writeHead(204).end();
+      }
+      if (req.method === "GET" && req.url === "/v1/fingerprint/turbo") {
+        if (!sandboxDigestToServe) return res.writeHead(404).end();
+        return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(sandboxDigestToServe));
+      }
+      res.writeHead(404).end();
+    });
+  });
+  await new Promise((resolve) => turboServer.listen(0, "127.0.0.1", resolve));
+  const turboServerUrl = `http://127.0.0.1:${turboServer.address().port}`;
+  try {
+    // 9a. Sanitization + causality levels (1) never ran, (4) dep cascade, (5) task env drift, (6) package inputs drift
+    dir = job("turbo-attrib", { session: { tier: "rama", branch: "feature/attrib", startedAtMs: 2000000 } });
+    const runsDir = join(dir, "workspace", ".turbo", "runs");
+    mkdirSync(runsDir, { recursive: true });
+    writeFileSync(
+      join(runsDir, "run.json"),
+      JSON.stringify({
+        turboVersion: "2.11.10",
+        envMode: "strict",
+        frameworkInference: true,
+        user: "sensitive-user-name",
+        repoPath: "/secret/local/repo/path",
+        scmState: { sha: "aaaa1111bbbb2222cccc3333dddd4444eeee5555" },
+        globalCacheInputs: {
+          files: { "package.json": "11112222333344445555666677778888" },
+          hashOfExternalDependencies: "abcdef0123456789abcdef",
+          hashOfInternalDependencies: "",
+          environmentVariables: {
+            configured: ["PUBLIC_ENV=raw-nonsecret-value", "MY_API_SECRET=super-secret-value-999"],
+            inferred: [],
+          },
+        },
+        execution: { cached: 0, attempted: 4, startTime: 2001000, endTime: 2009000 },
+        tasks: [
+          {
+            taskId: "pkg-a#build",
+            task: "build",
+            hash: "ci-hash-a",
+            command: "secret-cmd --flag",
+            cliArguments: ["--secret-arg"],
+            expandedOutputs: ["dist/secret.js"],
+            logFile: "packages/a/.turbo/turbo-build.log",
+            dependencies: [],
+            inputs: { "src/a.ts": "ci-file-hash-a" },
+            environmentVariables: { configured: ["TASK_FLAG=ci-only-val", "STRIPE_KEY=sk_live_never_leak"], inferred: [] },
+            resolvedTaskDefinition: { cache: true },
+            cache: { status: "MISS", local: false, remote: false, timeSaved: 0 },
+            execution: { startTime: 2001000, endTime: 2004000 },
+          },
+          {
+            taskId: "pkg-b#build",
+            task: "build",
+            hash: "ci-hash-b",
+            dependencies: ["pkg-a#build"],
+            inputs: { "src/b.ts": "same-b" },
+            environmentVariables: { configured: [], inferred: [] },
+            resolvedTaskDefinition: { cache: true },
+            cache: { status: "MISS", local: false, remote: false, timeSaved: 0 },
+            execution: { startTime: 2004000, endTime: 2006000 },
+          },
+          {
+            taskId: "pkg-c#build",
+            task: "build",
+            hash: "ci-hash-c",
+            dependencies: [],
+            inputs: { "src/c.ts": "ci-modified-c" },
+            environmentVariables: { configured: [], inferred: [] },
+            resolvedTaskDefinition: { cache: true },
+            cache: { status: "MISS", local: false, remote: false, timeSaved: 0 },
+            execution: { startTime: 2006000, endTime: 2007500 },
+          },
+          {
+            taskId: "pkg-d#test",
+            task: "test",
+            hash: "ci-hash-d",
+            dependencies: [],
+            inputs: { "src/d.ts": "same-d" },
+            environmentVariables: { configured: [], inferred: [] },
+            resolvedTaskDefinition: { cache: true },
+            cache: { status: "MISS", local: false, remote: false, timeSaved: 0 },
+            execution: { startTime: 2007500, endTime: 2009000 },
+          },
+        ],
+      }),
+    );
+
+    // First run once without sandbox digest to inspect uploaded CI digest, then synthesize matching sandbox digest.
+    r = await report(dir, { env: { CI_CACHE_URL: turboServerUrl, CI_CACHE_TOKEN: "tok-turbo-123" } });
+    check(r.code === 0 && turboPutCount === 1 && uploadedTurboDigest !== null, "uploads sanitized CI Turbo digest on rama");
+    check(
+      !uploadedTurboDigest.includes("sensitive-user-name") &&
+        !uploadedTurboDigest.includes("/secret/local/repo/path") &&
+        !uploadedTurboDigest.includes("secret-cmd") &&
+        !uploadedTurboDigest.includes("secret-arg") &&
+        !uploadedTurboDigest.includes("dist/secret.js") &&
+        !uploadedTurboDigest.includes("turbo-build.log") &&
+        !uploadedTurboDigest.includes("super-secret-value-999") &&
+        !uploadedTurboDigest.includes("raw-nonsecret-value") &&
+        !uploadedTurboDigest.includes("ci-only-val") &&
+        !uploadedTurboDigest.includes("sk_live_never_leak"),
+      "sanitized digest strips user/repoPath/command/cliArguments/expandedOutputs/logFile and never stores raw env values or secrets",
+    );
+    const ciDigest = JSON.parse(uploadedTurboDigest);
+    check(
+      ciDigest.v === 1 &&
+        ciDigest.global.envConfigured.MY_API_SECRET === "<redacted-set>" &&
+        /^[0-9a-f]{16}$/.test(ciDigest.global.envConfigured.PUBLIC_ENV) &&
+        ciDigest.tasks["pkg-a#build"].envConfigured.STRIPE_KEY === "<redacted-set>",
+      "redacts secret env keys to <redacted-set> and truncates non-secret hashes to 16 hex chars",
+    );
+
+    // Now serve a sandbox digest differing in task env (pkg-a), dep cascade (pkg-b), inputs (pkg-c), missing task (pkg-d)
+    sandboxDigestToServe = structuredClone(ciDigest);
+    sandboxDigestToServe.tasks["pkg-a#build"].hash = "sb-hash-a";
+    sandboxDigestToServe.tasks["pkg-a#build"].envConfigured.TASK_FLAG = "0000000000000000";
+    sandboxDigestToServe.tasks["pkg-b#build"].hash = "sb-hash-b";
+    sandboxDigestToServe.tasks["pkg-c#build"].hash = "sb-hash-c";
+    sandboxDigestToServe.tasks["pkg-c#build"].inputsHash = "ffffffffffffffff";
+    delete sandboxDigestToServe.tasks["pkg-d#test"];
+
+    r = await report(dir, { env: { CI_CACHE_URL: turboServerUrl, CI_CACHE_TOKEN: "tok-turbo-123" } });
+    check(
+      r.code === 0 &&
+        r.summary.includes("#### Turbo miss root causes vs sandbox") &&
+        r.summary.includes("| `pkg-a#build` |") &&
+        r.summary.includes("task env drift (TASK_FLAG)") &&
+        r.summary.includes("upstream dependency cascade (pkg-a#build)") &&
+        r.summary.includes("package file input drift") &&
+        r.summary.includes("sandbox never ran task"),
+      `classifies tasks across causality levels (1,4,5,6) (got:\n${r.summary})`,
+    );
+
+    // 9b. Causality level (3): global env/file drift
+    sandboxDigestToServe = structuredClone(ciDigest);
+    sandboxDigestToServe.global.envConfigured.PUBLIC_ENV = "9999999999999999";
+    sandboxDigestToServe.tasks["pkg-a#build"].hash = "sb-hash-a";
+    r = await report(dir, { env: { CI_CACHE_URL: turboServerUrl, CI_CACHE_TOKEN: "tok-turbo-123" } });
+    check(r.summary.includes("global drift: global env: PUBLIC_ENV"), "classifies global env drift naming exact env var");
+
+    // 9c. Causality level (2): commit/rebase SHA drift
+    sandboxDigestToServe = structuredClone(ciDigest);
+    sandboxDigestToServe.scmSha = "1111000022223333444455556666777788889999";
+    sandboxDigestToServe.tasks["pkg-a#build"].hash = "sb-hash-a";
+    r = await report(dir, { env: { CI_CACHE_URL: turboServerUrl, CI_CACHE_TOKEN: "tok-turbo-123" } });
+    check(r.summary.includes("commit/rebase SHA drift (sandbox 1111000 vs ci aaaa111)"), "classifies commit/rebase SHA drift");
+
+    // 9d. main-ro MUST NOT PUT /v1/fingerprint/turbo
+    turboPutCount = 0;
+    const roTurbo = job("turbo-ro", { session: { tier: "main-ro", branch: "main", startedAtMs: 2000000 } });
+    mkdirSync(join(roTurbo, "workspace", ".turbo", "runs"), { recursive: true });
+    copyFileSync(join(runsDir, "run.json"), join(roTurbo, "workspace", ".turbo", "runs", "run.json"));
+    r = await report(roTurbo, { env: { CI_CACHE_URL: turboServerUrl, CI_CACHE_TOKEN: "tok-turbo-123" } });
+    check(r.code === 0 && turboPutCount === 0, "main-ro never PUTs /v1/fingerprint/turbo");
+  } finally {
+    await new Promise((resolve) => turboServer.close(resolve));
+  }
+
   console.log("e2e report: OK");
 } catch (error) {
   console.error(error instanceof Error ? error.message : error);

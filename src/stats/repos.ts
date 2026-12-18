@@ -1,5 +1,7 @@
 import { COLUMNS } from "../metrics/record.ts";
-import { addResult, emptyCounters, finish, num, repoFilter, shapeBranches, since, type Counters, type Range } from "./queries.ts";
+import { addResult, emptyCounters, finish, num, repoFilter, shapeBranches, since, toIso, type Counters, type Range } from "./queries.ts";
+
+export { toIso };
 
 // GET /v1/stats/repos: the repos with traffic in the range, without the client knowing their ids.
 // Two queries: totals per repo (and the latest request) and the branches, to count each
@@ -29,6 +31,7 @@ export function repoBranchesSql(dataset: string, range: Range, repoIds?: readonl
     `FROM ${dataset}`,
     `WHERE ${since(range)}${repoFilter(repoIds)} AND ${COLUMNS.tier} = 'rama'`,
     `GROUP BY repo_id, branch, kind, protocol, result, writer_kind`,
+    `ORDER BY repo_id, branch`,
     `LIMIT 10000`,
     `FORMAT JSON`,
   ].join("\n");
@@ -43,17 +46,6 @@ export interface RepoStats {
   totals: Counters;
   /** Branches with reuseAlert in the range. */
   reuseAlerts: number;
-}
-
-const AE_DATETIME = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})$/u;
-
-/** AE returns `YYYY-MM-DD HH:MM:SS` in UTC; ISO and Unix seconds are accepted too. */
-export function toIso(value: unknown): string | null {
-  if (typeof value === "number" && Number.isFinite(value) && value > 0) return new Date(value * 1000).toISOString();
-  if (typeof value !== "string" || value === "") return null;
-  const match = AE_DATETIME.exec(value);
-  const date = new Date(match ? `${match[1]}T${match[2]}Z` : value);
-  return Number.isNaN(date.getTime()) ? null : date.toISOString();
 }
 
 const repoIdOf = (row: Record<string, unknown>): number | null => {
@@ -76,7 +68,11 @@ function draftFor(drafts: Map<number, Draft>, repoId: number): Draft {
   return draft;
 }
 
-function countAlerts(branchRows: Record<string, unknown>[], minWrites: number): Map<number, number> {
+function countAlerts(
+  branchRows: Record<string, unknown>[],
+  minWrites: number,
+  mainRefs?: ReadonlySet<string>,
+): Map<number, number> {
   const byRepo = new Map<number, Record<string, unknown>[]>();
   for (const row of branchRows) {
     const repoId = repoIdOf(row);
@@ -85,13 +81,15 @@ function countAlerts(branchRows: Record<string, unknown>[], minWrites: number): 
     list.push(row);
     byRepo.set(repoId, list);
   }
-  return new Map([...byRepo].map(([repoId, rows]) => [repoId, shapeBranches(rows, minWrites).filter((b) => b.reuseAlert).length]));
+  return new Map(
+    [...byRepo].map(([repoId, rows]) => [repoId, shapeBranches(rows, minWrites, mainRefs).filter((b) => b.reuseAlert).length]),
+  );
 }
 
 export function shapeRepos(
   rows: Record<string, unknown>[],
   branchRows: Record<string, unknown>[],
-  options: { minWrites: number; knownNames: ReadonlyMap<number, string> },
+  options: { minWrites: number; knownNames: ReadonlyMap<number, string>; mainRefs?: ReadonlySet<string> },
 ): RepoStats[] {
   const drafts = new Map<number, Draft>();
   for (const row of rows) {
@@ -107,7 +105,7 @@ export function shapeRepos(
       draft.namedAt = seen ?? "";
     }
   }
-  const alerts = countAlerts(branchRows, options.minWrites);
+  const alerts = countAlerts(branchRows, options.minWrites, options.mainRefs);
   const list = [...drafts.values()].map(({ stats }) => {
     finish(stats.totals);
     stats.repo ??= options.knownNames.get(stats.repoId) ?? null;

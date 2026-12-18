@@ -16,7 +16,7 @@ import {
 } from "../storage/edge-cache.ts";
 import { getWithFallback, headWithFallback, readResult, tierLayout } from "../storage/tiers.ts";
 import { putStreaming, writablePrefix } from "../storage/upload.ts";
-import { timer } from "../timing.ts";
+import { nowMs, timer } from "../timing.ts";
 import type { AppEnv } from "../types.ts";
 
 // Minimal WebDAV for sccache 0.19's `webdav` backend (OpenDAL). It only implements
@@ -107,7 +107,7 @@ export function davRoutes() {
     }
 
     const session = c.get("session");
-    const serveEdge = (matched: NonNullable<typeof edge>) => {
+    const serveEdge = (matched: NonNullable<typeof edge>, r2Ms = 0) => {
       const edgeMeta = readEdgeMeta(matched.response);
       recordCacheEvent(c, {
         protocol: "sccache",
@@ -115,18 +115,30 @@ export function davRoutes() {
         writerKind: edgeMeta.writerKind,
         bytes: edgeMeta.contentLength,
         durationMs: 0,
+        r2Ms,
+        wireBytes: edgeMeta.contentLength,
       });
       return c.body(edgeResponseBody(matched.response), 200, clientHeadersFromEdge(matched.response));
     };
 
-    if (edge && edge.index === 0) return serveEdge(edge);
+    if (edge && edge.index === 0) return serveEdge(edge, 0);
 
     const r2Layout = edge ? { write: layout.write, read: layout.read.slice(0, edge.index) } : layout;
+    const r2Start = nowMs();
     const hit = await getWithFallback(c.env.CACHE, r2Layout, path, timer(c), waitUntil);
+    const r2Ms = Math.max(0, nowMs() - r2Start);
     if (!hit) {
-      if (edge) return serveEdge(edge);
+      if (edge) return serveEdge(edge, r2Ms);
       if (useEdge) {
-        recordCacheEvent(c, { protocol: "sccache", result: "miss", writerKind: "", bytes: 0, durationMs: 0 });
+        recordCacheEvent(c, {
+          protocol: "sccache",
+          result: "miss",
+          writerKind: "",
+          bytes: 0,
+          durationMs: 0,
+          r2Ms,
+          wireBytes: 0,
+        });
       }
       throw new HttpError(404, "not_found", "Not found");
     }
@@ -139,6 +151,8 @@ export function davRoutes() {
         writerKind,
         bytes: hit.object.size,
         durationMs: 0,
+        r2Ms,
+        wireBytes: hit.object.size,
       });
     }
     const headers = davHeaders(hit.object);
@@ -154,10 +168,20 @@ export function davRoutes() {
     const prefix = writablePrefix(await layoutOf(c));
     const kind = c.get("session").kind;
     const r2Key = prefix + path;
+    const r2Start = nowMs();
     const object = await timer(c)("r2-put", () => putStreaming(c, r2Key, { [META_WRITER]: kind }));
+    const r2Ms = Math.max(0, nowMs() - r2Start);
     if (path !== CHECK_OBJECT) {
       invalidateEdgeCache(c, r2Key);
-      recordCacheEvent(c, { protocol: "sccache", result: "write", writerKind: kind, bytes: object.size, durationMs: 0 });
+      recordCacheEvent(c, {
+        protocol: "sccache",
+        result: "write",
+        writerKind: kind,
+        bytes: object.size,
+        durationMs: 0,
+        r2Ms,
+        wireBytes: object.size,
+      });
     }
     return c.body(null, 201);
   });

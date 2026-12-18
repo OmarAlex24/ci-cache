@@ -164,8 +164,8 @@ describe("post-auth Cloudflare edge cache", () => {
     expect(points).toEqual([
       {
         indexes: [String(TEST_REPO_ID)],
-        blobs: [String(TEST_REPO_ID), "main", "ci", "turbo", "hit", "ci", "main", "acme/widgets"],
-        doubles: [8, 420],
+        blobs: [String(TEST_REPO_ID), "main", "ci", "turbo", "hit", "ci", "main", "acme/widgets", "", ""],
+        doubles: [8, 420, 0, expect.any(Number), 8],
       },
     ]);
 
@@ -210,7 +210,8 @@ describe("post-auth Cloudflare edge cache", () => {
     expect(spy.counts.get).toBe(1);
     expect(spy.keys.get[0]).toContain("ramas/");
     expect(points[0]?.blobs?.slice(4, 6)).toEqual(["hit-main", "ci"]);
-    expect(points[0]?.doubles).toEqual([8, 420]);
+    expect(points[0]?.doubles?.slice(0, 2)).toEqual([8, 420]);
+    expect(points[0]?.doubles?.[4]).toBe(8);
 
     // PUT overwrites & invalidates edge cache
     const put2 = await call(
@@ -321,8 +322,8 @@ describe("post-auth Cloudflare edge cache", () => {
     expect(points).toEqual([
       {
         indexes: [String(TEST_REPO_ID)],
-        blobs: [String(TEST_REPO_ID), "rama", "ci", "sccache", "hit", "sandbox", "feat/dav-edge", "acme/widgets"],
-        doubles: [12, 0],
+        blobs: [String(TEST_REPO_ID), "rama", "ci", "sccache", "hit", "sandbox", "feat/dav-edge", "acme/widgets", "", ""],
+        doubles: [12, 0, 0, expect.any(Number), 12],
       },
     ]);
 
@@ -422,7 +423,7 @@ describe("post-auth Cloudflare edge cache", () => {
     expect(hit2.headers.get("x-ci-writer-kind")).toBeNull();
     expect(spy.counts.get).toBe(0);
     expect(points[0]?.blobs?.slice(3, 6)).toEqual(["go", "hit", "ci"]);
-    expect(points[0]?.doubles).toEqual([18, 0]);
+    expect(points[0]?.doubles).toEqual([18, 0, 0, expect.any(Number), 18]);
 
     // v1.2 client (NO x-go-accept-encoding) MUST get 404 on BOTH GET and HEAD even though entry is warm at edge!
     spy.reset();
@@ -533,7 +534,7 @@ describe("post-auth Cloudflare edge cache", () => {
     expect(spy.counts.head).toBe(0);
     expect(spy.counts.get).toBe(1);
     expect(points).toHaveLength(1);
-    expect(points[0]?.doubles).toEqual([64, 0]);
+    expect(points[0]?.doubles).toEqual([64, 0, expect.any(Number), expect.any(Number), 32]);
     expect(points[0]?.blobs?.slice(3, 6)).toEqual(["archive", "hit", "sandbox"]);
     await flush();
 
@@ -548,7 +549,7 @@ describe("post-auth Cloudflare edge cache", () => {
     expect(spy.counts.head).toBe(0);
     expect(spy.counts.get).toBe(0);
     expect(points).toHaveLength(1);
-    expect(points[0]?.doubles).toEqual([64, 0]);
+    expect(points[0]?.doubles).toEqual([64, 0, 0, expect.any(Number), 32]);
     expect(points[0]?.blobs?.slice(3, 6)).toEqual(["archive", "hit", "sandbox"]);
 
     // Retry on edge hit suppresses duplicate AE metric

@@ -9,7 +9,7 @@ import type { AppEnv } from "../types.ts";
 import { branchAllowed, findSandboxKey, repoHasBoundSandboxKeys } from "./keys.ts";
 import { verifyGithubOidc } from "./oidc.ts";
 import { resolveSandboxPool, resolveSandboxTier } from "./policy.ts";
-import { signSession, type SessionClaims } from "./token.ts";
+import { sanitizeSourceLabel, signSession, type SessionClaims } from "./token.ts";
 
 export const SANDBOX_KEY_PREFIX = "sk_";
 export const RO_CAPABLE_HEADER = "x-ci-cache-ro-capable";
@@ -62,6 +62,7 @@ export function sessionRoutes(deps: { jwks: JWTVerifyGetKey }) {
         baseBranch = requestedBase;
       }
       const pool = resolveSandboxPool(entry, tier, config);
+      const src = sanitizeSourceLabel(entry.label);
       claims = {
         v: 1,
         repoId: entry.repoId,
@@ -72,6 +73,7 @@ export function sessionRoutes(deps: { jwks: JWTVerifyGetKey }) {
         exp,
         ...(baseBranch !== undefined ? { baseBranch } : {}),
         ...(pool !== undefined ? { pool } : {}),
+        ...(src !== undefined ? { src } : {}),
       };
     } else {
       // A 401 (bad token) or 403 (owner not allowed) counts against the client IP's limit.
@@ -88,6 +90,10 @@ export function sessionRoutes(deps: { jwks: JWTVerifyGetKey }) {
       };
     }
 
+    const colo = (c.req.raw.cf as { colo?: string } | undefined)?.colo;
+    if (typeof colo === "string" && colo !== "") {
+      c.header("x-ci-cache-colo", colo);
+    }
     c.header("cache-control", "no-store");
     return c.json({
       token: await signSession(claims, secret),

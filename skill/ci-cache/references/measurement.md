@@ -24,19 +24,32 @@ and the traps it found.
   the median:
 
   ```bash
-  bash scripts/job-durations.sh O/R --job ci --event pull_request --limit 20
+  bash scripts/job-durations.sh O/R --job ci --event pull_request --limit 20 --by-runner
   ```
 
   For the before/after of onboarding, `--compare` splits the runs at a date
   or at the commit that enabled ci-cache (its committer date) and prints a
-  markdown table of the medians, ready for the PR:
+  markdown table with median and `p25–p75` (IQR), ready for the PR:
 
   ```bash
-  bash scripts/job-durations.sh O/R --job ci --event pull_request --compare <commit>
+  bash scripts/job-durations.sh O/R --job ci --event pull_request \
+    --since 2026-10-01 --until 2026-11-15 --compare <commit> --by-runner --step "Turbo|Rust" --with-cache
   ```
 
-  It checks the remaining API quota first (about 2 × `--limit` calls). The
-  script is an identical copy of the engine's `scripts/job-durations.sh`.
+  Useful flags:
+  - `--since` / `--until`: bound the created window (`YYYY-MM-DD`) so `--compare`
+    never samples stale newest-N runs far from the cut-off;
+  - `--runner <regex>` / `--by-runner`: filter or stratify by runner labels;
+    `--compare` warns loudly if runner label sets changed across the boundary
+    (e.g. Boat → InstaBox) so runner migrations are never conflated with cache changes;
+  - `--step <regex>`: report median / IQR for matching steps (0 extra API calls);
+  - `--with-cache`: opt-in job log fetch to parse `ci-cache metrics:` / `ci-cache report:`
+    lines alongside duration;
+  - when `--job` is set, completed runs whose target job succeeded are included even if
+    an unrelated job failed (pass `--run-success` to require whole-run success).
+
+  It checks the remaining API quota first. The script is an identical copy of
+  the engine's `scripts/job-durations.sh`.
 
   The run's wall-clock time (`gh run list`) includes queueing. Don't use it.
 - **Per task**: boated-ci's `task-metrics.ts` table gives the seconds per
@@ -135,13 +148,24 @@ To see where the time goes:
   - misses at about the number of crates the PR changed;
   - 0 timeouts and 0 write errors.
 - `cache-stats.sh O/R --range 24h`:
-  - `hit-main` share (`from-main`): how much branches lean on main;
-  - per branch, `reuse` = `ciHitsOnSandboxObjects / sandboxWrites`.
+  - `hit-main` (`from-main`), `from-sandbox`, and `byProtocolKind` (CI vs sandbox per protocol)
+    plus Turbo time saved attributed by writer (`from main`, `from sandbox`, `from CI branch`).
+  - per branch, `reuse` = `ciHitsOnSandboxObjects / sandboxWrites` and `reuseStatus`
+    (`unreachable_main`, `no_ci`, `ci_only`, `low_volume`, `alert`, `partial`, `ok`).
     In the first rollout, **96 %** of what the sandbox compiled on a branch
     was reused by that branch's PR CI.
-  - `reuseAlert` is true at ≥ 20 sandbox writes with 0 reused. It is also
-    true on a branch CI never read (a benchmark branch, a sandbox-only
-    experiment), which the script shows as `no-ci`. Not an error there.
+  - `reuseAlert` requires `ciReads > 0` and excludes `main`/`master`; `partialReuseAlert`
+    flags branches with partial (< 50 %) reuse and ≥ N CI misses; `orphans` tracks dead
+    writes on `main`/`master` and WIP `no_ci` branches separately.
+- **Multi-provider runner locality & latency (`GET /v1/stats/timeseries`, `Server-Timing`, `X-CI-Cache-Colo`)**:
+  - `POST /v1/session` emits `X-CI-Cache-Colo` (`cf.colo`), and every cache data point
+    records `colo`, `sourceLabel`, `r2Ms`, `totalMs`, and `wireBytes`.
+  - Query `GET /v1/stats/timeseries?repo=<id>&range=7d&bucket=hour` to inspect `avgR2Ms`,
+    `p95R2Ms`, `hitRate`, and active `colos` across runner providers (e.g. WEUR Boat vs US
+    runners).
+  - For cross-region fleets, enable **R2 Local Uploads**
+    (`pnpm wrangler r2 bucket local-uploads enable <bucket>`) and put the Worker on a
+    **Custom Domain** (`--domain <host>`) so `caches.default` caches hot reads at each edge PoP.
 - `byKind.sandbox` hit rate tells you whether sandboxes are reading `main/`
   well. A low rate usually means the sandbox's environment differs from
   CI's: read the action's `cache key mismatch` warnings, or run

@@ -12,5 +12,7 @@ export interface AppEnv {
     statsKey: StatsKeyEntry;
     /** Limiter for failed credentials (ratelimit.ts); undefined when off. */
     failureLimiter: FailureLimiter | undefined;
+    /** Request start timestamp (performance.now()) for totalMs telemetry. */
+    reqStartMs?: number;
   } & TimingVariables;
 }

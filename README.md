@@ -321,10 +321,12 @@ GitHub) does.
 | Identity | Tier | Reads | Writes |
 | --- | --- | --- | --- |
 | OIDC, an event in `MAIN_WRITE_EVENTS` (default `push`) on a ref in `MAIN_REFS` | `main` | `main/` | `main/` |
-| OIDC with `head_ref` (pull_request, pull_request_target) | `rama` (branch) = `head_ref` | its branch, then `main/` | its branch |
+| OIDC, `pull_request_target` | `rama` = `prt/<head_ref>` (or `main-ro` if `head_ref` absent on `MAIN_REFS`) | own isolated branch, then `main/` | own isolated branch |
+| OIDC with `head_ref` (`pull_request`) | `rama` = `head_ref` (+ optional stacked `baseBranch = base_ref`) | `[own, main, base]` (or `[main, [own,] shared]` on opt-in `SHARED_RAMA_REPOS`; archives `[own, base, main]`) | own branch (or shared non-main pool) |
 | OIDC, another event on a main ref (schedule, workflow_dispatch...) | `main-ro` | `main/` | nothing (403) |
-| OIDC on any other ref (push to a branch, tags) | `rama` (branch) = the ref name | its branch, then `main/` | its branch |
-| Sandbox key `sk_...` | **always** `rama` (branch), even if the branch is named `main`; only on its `branches` patterns, if the key has them | its branch, then `main/` | its branch |
+| OIDC on any other ref (push to a branch, `merge_group`, tags) | `rama` = the ref name | own branch, then `main/` (or `[main, shared]` on `SHARED_RAMA_REPOS`) | own branch (or shared non-main pool) |
+| Sandbox key `sk_...` on a `MAIN_REFS` branch | `main-ro` when `SANDBOX_MAIN_READONLY=true` or (`auto` + `X-CI-Cache-RO-Capable: 1`); else `rama` | `main/` (on `main-ro`) or own branch then `main/` | nothing on `main-ro` (prevents unreachable orphan writes) |
+| Sandbox key `sk_...` on a non-main branch | `rama` (only on its `branches` patterns, if configured; supports optional `baseBranch`) | `[own, main, base]` (or `[main, shared]` on `SHARED_RAMA_REPOS` for unbound keys unless `sharedPool: false`) | own branch (or shared non-main pool) |
 
 Rules are evaluated in that order: `head_ref` is checked before "main ref" because
 `pull_request_target` carries `ref = refs/heads/main` (the base branch) and must land in the
@@ -353,7 +355,7 @@ Full detail in [`openapi.yaml`](openapi.yaml).
 | Endpoint | Credential | What it does |
 | --- | --- | --- |
 | `GET /health` | none | liveness check |
-| `POST /v1/session` | OIDC or `sk_...` | issues the session token |
+| `POST /v1/session` | OIDC or `sk_...` | issues the session token (emits `X-CI-Cache-Colo` with serving `cf.colo`) |
 | `GET /v8/artifacts/status` | session | `{"status":"enabled"}` |
 | `GET`/`HEAD`/`PUT /v8/artifacts/{hash}` | session | Turbo artifacts |
 | `POST /v8/artifacts` | session | batch lookup |
@@ -364,8 +366,10 @@ Full detail in [`openapi.yaml`](openapi.yaml).
 | `POST /v1/archive/uploads`, `PUT /v1/archive/uploads/parts/{n}`, `POST /v1/archive/uploads/complete` | session | archive upload session, parts and completion |
 | `GET /v1/archive/blobs/{source}/{blobId}` | session | archive bytes, with one optional range |
 | `PUT`/`GET /v1/fingerprint` | session | stores the session's cache fingerprint / returns the one to compare against ([Fingerprints](#sandbox-vs-ci-fingerprints)) |
-| `GET /v1/stats?repo=&range=` | `rk_...` | hits, misses, bytes, time saved, by tier, kind and protocol |
-| `GET /v1/stats/branches?repo=&range=&includeDiff=` | `rk_...` | reuse per branch and per protocol, `reuseAlert`, optional server-side fingerprint diffs |
+| `PUT`/`GET /v1/fingerprint/turbo` | session | stores/returns a sanitized `v: 1` Turbo run digest for cross-side miss attribution in `report/action.yml` |
+| `GET /v1/stats?repo=&range=` | `rk_...` | hits, misses, bytes, writer-attributed time saved, by tier, kind, protocol and `byProtocolKind` |
+| `GET /v1/stats/branches?repo=&range=&includeDiff=` | `rk_...` | reuse per branch and per protocol, `reuseStatus`, `reuseAlert`, `partialReuseAlert`, `orphans`, optional server-side fingerprint diffs |
+| `GET /v1/stats/timeseries?repo=&range=&bucket=` | `rk_...` | hourly/daily time-series buckets (`hitRate`, `avgR2Ms`, `p95R2Ms`, `colos`, optional `from`/`to`/`protocol`/`kind`) |
 | `GET /v1/stats/repos?range=` | `rk_...` | the repos with traffic: name, totals, `lastSeenAt` and how many branches have `reuseAlert` |
 | `GET /v1/stats/storage` | `rk_...` | exact R2 bytes/objects by repo, tier and protocol; AE estimate before the first cron snapshot |
 
@@ -446,18 +450,32 @@ Every cache request (a GET or PUT of an object; not HEADs, the batch lookup or
 | `blob6` | writer-kind of the object read (`ci` \| `sandbox`; empty on misses) |
 | `blob7` | the session's branch |
 | `blob8` | repo name (`owner/repo`); empty in data points from before `/v1/stats/repos` |
+| `blob9` | Cloudflare edge datacenter IATA code (`cf.colo`); empty in pre-upgrade rows |
+| `blob10` | telemetry source label (sandbox key `label` or CI OIDC `workflow`, capped at 64 chars) |
 | `double1` | bytes |
-| `double2` | the artifact's saved duration in ms (Turbo's `x-artifact-duration`; 0 for sccache) |
+| `double2` | the artifact's saved duration in ms (Turbo's `x-artifact-duration`; 0 for other protocols) |
+| `double3` | R2 I/O duration in ms (`0` on edge-cache hits and pre-upgrade rows) |
+| `double4` | total Worker handling duration in ms |
+| `double5` | wire bytes transferred |
 
 `hit-main` is a branch-tier (`rama`) hit served from `main/`. `/v1/stats*` queries the
 Analytics Engine SQL API and sums `_sample_interval` (not `COUNT()`), so counts stay correct
-if AE samples. AE keeps data for 3 months: the maximum range is `90d`.
+if AE samples. AE keeps data for 3 months: the maximum range is `90d`. `/v1/stats` includes
+writer attribution (`hitsFromSandbox`, `timeSavedFromSandboxMs`, `timeSavedFromMainMs`,
+`timeSavedFromCiBranchMs`) and `byProtocolKind` (retroactively across existing 90-day rows).
+`/v1/stats/timeseries` buckets counts, R2 latency (`avgR2Ms`, `p95R2Ms` filtered on
+`blob9 != ''` so pre-upgrade zeros never bias percentiles), and active `colos`.
 
-`reuseAlert` in `/v1/stats/branches` is evaluated **per protocol**: it is `true` when any
-protocol wrote at least `REUSE_ALERT_MIN_WRITES` objects on a branch and that branch's CI
-hit none of that protocol's sandbox objects. One reused archive therefore cannot hide
-hundreds of missed Rust or Go compilations. `includeDiff=true` attaches a redacted,
-stack-aware sandbox-vs-CI fingerprint diff to up to ten alert branches.
+`reuseAlert` in `/v1/stats/branches` is evaluated **per protocol**: it is `true` only on
+non-main branches where a protocol wrote at least `REUSE_ALERT_MIN_WRITES` objects, CI read
+the branch (`ciReads > 0`), and CI hit none of that protocol's sandbox objects. One reused
+archive therefore cannot hide hundreds of missed Rust or Go compilations. `partialReuseAlert`
+flags non-main branches with `< 50 %` reuse and `>= REUSE_ALERT_MIN_WRITES` CI misses;
+`reuseStatus` classifies every branch/protocol (`unreachable_main`, `no_ci`, `ci_only`,
+`low_volume`, `alert`, `partial`, `ok`), and top-level `orphans` reports dead writes on
+`main`/`master` and WIP `no_ci` branches separately. `includeDiff=true` attaches redacted,
+stack-aware fingerprint diffs to up to ten branches, prioritizing `reuseAlert` then
+`partialReuseAlert` so unreachable/WIP branches never steal slots.
 
 `/v1/stats/repos` lists the repos that had traffic in the range, without asking for their
 ids: the name (from `blob8`; for old data points, from `SANDBOX_KEYS`; otherwise `null`), the
@@ -466,13 +484,15 @@ totals, the latest request (`lastSeenAt`) and how many branches have `reuseAlert
 a 403. Each call makes two SQL API queries: a dashboard using it should cache it for a few
 minutes.
 
-### Server-Timing
+### Server-Timing and Runner Locality
 
 Every response carries `Server-Timing` with the Worker's time, in ms: `session` (verifying
 the token), `r2-own` and `r2-main` (each R2 read; a branch shows both because they are read
 concurrently), `r2-put` (a write) and `total` (until the Worker hands over the response; the
-R2 body keeps streaming afterwards). `curl -w '%{time_starttransfer}
-%header{server-timing}'` separates the network from the Worker and from R2.
+R2 body keeps streaming afterwards). `POST /v1/session` also emits `X-CI-Cache-Colo` with the
+serving Cloudflare datacenter (`cf.colo`). `curl -w '%{time_starttransfer} %header{server-timing}'`
+plus `GET /v1/stats/timeseries` (`avgR2Ms`, `p95R2Ms`, `colos`) separates network latency from
+R2 latency across multi-provider runner fleets.
 
 ## Configuration
 
@@ -492,6 +512,9 @@ R2 body keeps streaming afterwards). `curl -w '%{time_starttransfer}
 | `ALLOWED_OWNERS` | `your-github-user-or-org` (a placeholder: set it before deploying) | allowed GitHub owners, comma-separated (case-insensitive) |
 | `MAIN_WRITE_EVENTS` | `push` | events that write to `main/` |
 | `MAIN_REFS` | `refs/heads/main,refs/heads/master` | refs that count as main |
+| `SANDBOX_MAIN_READONLY` | `auto` | `auto` (with `X-CI-Cache-RO-Capable: 1`), `true`, or `false` — narrows sandbox sessions on `MAIN_REFS` to read-only `main-ro` |
+| `SHARED_RAMA_REPOS` | *(empty)* | comma-separated numeric repo IDs opting private/internal non-main sessions into a shared non-main pool (`ramas/<repoId>/<pool>/`) |
+| `SHARED_RAMA_ALLOW_PUBLIC` | `false` | allow public OIDC repos in `SHARED_RAMA_REPOS` into the shared non-main pool (`pull_request_target` is always excluded) |
 | `SESSION_TTL_SECONDS` | `21600` (6 h) | session token lifetime |
 | `MAX_ARTIFACT_BYTES` | `104857600` (100 MB) | per-object cap on PUT |
 | `METRICS_DATASET` | `ci_cache` | AE dataset; must match the `METRICS` binding |
@@ -631,14 +654,22 @@ worse: the body crosses the Atlantic and a 512 KB read went up to ~0.9 s.
 R2 rules expire by **upload date**, not last use: a heavily used `main/` artifact still
 disappears at 30 days, the next `main` CI misses it once and writes it again.
 
-### Custom domain (optional)
+### Custom domain and Cloudflare production optimizations
 
 By default the Worker answers at `https://<name>.<your-subdomain>.workers.dev`, which shows
-your account's subdomain. To serve it on a hostname of your own instead, in a zone that is
-active on Cloudflare in the same account:
+your account's subdomain **and disables Cloudflare's `caches.default` edge cache**. To serve
+it on a hostname of your own (and activate post-auth edge caching for Turbo, sccache, Go, and
+archive chunks <= 32 MiB), in a zone that is active on Cloudflare in the same account:
 
 ```sh
 bash scripts/bootstrap.sh --name <name> --allowed-owners <owner> --domain cache.example.com
+```
+
+Also enable **R2 Local Uploads** on your bucket so writes commit to the nearest datacenter
+before asynchronous replication (huge win for multi-region sandboxes and CI runners):
+
+```sh
+pnpm wrangler r2 bucket local-uploads enable <bucket>
 ```
 
 The deploy config then gets `"routes": [{ "pattern": "cache.example.com", "custom_domain":
@@ -894,6 +925,14 @@ cache fingerprint (it needs `cache-fingerprint.sh` next to it, or
 `CI_CACHE_FINGERPRINT_SCRIPT`) so the branch's CI can compare it; a failed upload is only a
 warning.
 
+**Per-checkout & git worktree isolation + doctor.** `ci-cache-env.sh` isolates each checkout
+and git worktree into `~/.ci-cache/envs/<sha256(checkout)[:16]>.env` (updating `~/.ci-cache.env`
+for manual shells), checks CI's uploaded fingerprint for proactive parity warnings, and sends
+`X-CI-Cache-RO-Capable: 1` so sandboxes on `main`/`master` stay read-only (`main-ro`).
+Run `bash ~/.ci-cache/ci-cache-check.sh [--json] [--strict] [--upload-turbo]` to diagnose
+session health, static `turbo.json`/Rust/Go lint, live fingerprint parity, and upload a
+sanitized `v: 1` Turbo run digest for CI miss attribution.
+
 **Renewal.** Sourcing `~/.ci-cache.env` renews the session by itself when the repo's branch
 has changed (`git switch`) or the 6 h token has less than 15 minutes left: it reruns the
 script, which needs `CI_CACHE_SANDBOX_KEY` still in the environment. If renewal fails it
@@ -942,19 +981,24 @@ work and lands on a warm machine, so it is not comparable). With `--compare` it 
 runs at the date, or the commit, where you enabled ci-cache:
 
 ```sh
-bash scripts/job-durations.sh <owner/repo> --workflow ci.yml --job build --compare <YYYY-MM-DD|commit>
+bash scripts/job-durations.sh <owner/repo> --workflow ci.yml --job build \
+  --since 2026-10-01 --until 2026-11-15 --compare <YYYY-MM-DD|commit> --by-runner --step "Build|Test" --with-cache
 ```
 
 ```
 | Job | Before | After | Change |
 | --- | ---: | ---: | ---: |
-| `build` | 12.3 min (n=20, 11.7 min–14.1 min) | 8.3 min (n=20, 8.0 min–9.9 min) | -32 % |
+| `build` | 12.3 min (n=20, p25–p75 11.9–12.8 min, 11.7 min–14.1 min) | 8.3 min (n=20, p25–p75 8.1–8.6 min, 8.0 min–9.9 min) | -32 % |
 ```
 
-It is read-only, makes one API call per run (`--limit` per side, default 20) and refuses to
-start when the hour's GitHub quota can't cover it. Fewer than 5 runs on a side get a `*`:
-no verdict yet. Skip the cold first run on `main`, and compare like with like (the same
-event, runner type and branch filter).
+It is read-only, makes one API call per run (`--limit` per side, default 20; opt-in `--with-cache`
+adds one job-log call per sampled job to parse `ci-cache metrics:` / `ci-cache report:`), and
+refuses to start when the hour's GitHub quota can't cover it. `--since`/`--until` bound the
+created window; `--runner`/`--by-runner` filter or stratify by runner labels (and `--compare`
+warns loudly if runner labels changed across the boundary); `--step <regex>` reports matching
+step durations with zero extra API calls. When `--job` is set, completed runs whose target job
+succeeded are included unless `--run-success` is passed. Fewer than 5 runs on a side get a `*`:
+no verdict yet. Skip the cold first run on `main`, and compare like with like.
 
 ## Adding support for your stack
 

@@ -73,6 +73,20 @@ jobs:
               core.info(`${name}: exported`);
             }
 
+      # --- Node / pnpm BEFORE ci-cache/setup (fingerprint accuracy) ------------
+      # Run pnpm/action-setup and actions/setup-node BEFORE ci-cache/setup so the
+      # setup-time fingerprint captures the job's real node_major and pm_major
+      # instead of the runner image's default Node version.
+      # No `cache: pnpm`: under the bind mount pnpm cannot hard-link from a
+      # restored store (EXDEV) and downloads everything anyway.
+      - name: "node: pnpm"
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+
+      - name: "node: Node 22"
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 22
+
       # --- Rust toolchain, then ci-cache, then rust-cache (this order) ---------
       # rust-toolchain.toml pins the release the image ships as `stable`, and
       # rustup knows toolchains only by name: rename the image's toolchain to
@@ -129,17 +143,6 @@ jobs:
           cache-targets: false
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      # --- Node / Turbo --------------------------------------------------------
-      - name: "node: pnpm"
-        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
-
-      # No `cache: pnpm`: under the bind mount pnpm cannot hard-link from a
-      # restored store (EXDEV) and downloads everything anyway.
-      - name: "node: Node 22"
-        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
-        with:
-          node-version: 22
 
       # Outputs go through env, never ${{ }} inside the script: `branch` is the
       # PR's head branch name, which the PR author chooses.

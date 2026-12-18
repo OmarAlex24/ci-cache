@@ -16,7 +16,7 @@ import {
 } from "../storage/edge-cache.ts";
 import { getWithFallback, headWithFallback, readResult, tierLayout, type TierLayout } from "../storage/tiers.ts";
 import { putStreaming, writablePrefix } from "../storage/upload.ts";
-import { timer } from "../timing.ts";
+import { nowMs, timer } from "../timing.ts";
 import type { AppEnv } from "../types.ts";
 
 const HEX64 = /^[0-9a-fA-F]{64}$/u;
@@ -115,12 +115,20 @@ export function goRoutes() {
     }
 
     const session = c.get("session");
-    const serveEdgeGet = (matched: NonNullable<typeof edge>) => {
+    const serveEdgeGet = (matched: NonNullable<typeof edge>, r2Ms = 0) => {
       // Must re-check encoding negotiation so v1.2 clients never receive gzipped payloads.
       const encoding = matched.response.headers.get("x-go-encoding") ?? undefined;
       if (encoding !== undefined && !acceptsEncoding(acceptEncoding, encoding)) {
         discardEdgeResponse(c, matched.response);
-        recordCacheEvent(c, { protocol: "go", result: "miss", writerKind: "", bytes: 0, durationMs: 0 });
+        recordCacheEvent(c, {
+          protocol: "go",
+          result: "miss",
+          writerKind: "",
+          bytes: 0,
+          durationMs: 0,
+          r2Ms,
+          wireBytes: 0,
+        });
         throw notFound();
       }
       const edgeMeta = readEdgeMeta(matched.response);
@@ -130,17 +138,29 @@ export function goRoutes() {
         writerKind: edgeMeta.writerKind,
         bytes: edgeMeta.contentLength,
         durationMs: 0,
+        r2Ms,
+        wireBytes: edgeMeta.contentLength,
       });
       return c.body(edgeResponseBody(matched.response), 200, clientHeadersFromEdge(matched.response));
     };
 
-    if (edge && edge.index === 0) return serveEdgeGet(edge);
+    if (edge && edge.index === 0) return serveEdgeGet(edge, 0);
 
     const r2Layout = edge ? { write: layout.write, read: layout.read.slice(0, edge.index) } : layout;
+    const r2Start = nowMs();
     const hit = await getWithFallback(c.env.CACHE, r2Layout, actionId, timer(c), waitUntil);
+    const r2Ms = Math.max(0, nowMs() - r2Start);
     if (!hit) {
-      if (edge) return serveEdgeGet(edge);
-      recordCacheEvent(c, { protocol: "go", result: "miss", writerKind: "", bytes: 0, durationMs: 0 });
+      if (edge) return serveEdgeGet(edge, r2Ms);
+      recordCacheEvent(c, {
+        protocol: "go",
+        result: "miss",
+        writerKind: "",
+        bytes: 0,
+        durationMs: 0,
+        r2Ms,
+        wireBytes: 0,
+      });
       throw notFound();
     }
     discardEdgeResponse(c, edge?.response);
@@ -148,7 +168,15 @@ export function goRoutes() {
     const encoding = meta[META_ENCODING];
     if (encoding !== undefined && !acceptsEncoding(acceptEncoding, encoding)) {
       await hit.object.body?.cancel?.();
-      recordCacheEvent(c, { protocol: "go", result: "miss", writerKind: "", bytes: 0, durationMs: 0 });
+      recordCacheEvent(c, {
+        protocol: "go",
+        result: "miss",
+        writerKind: "",
+        bytes: 0,
+        durationMs: 0,
+        r2Ms,
+        wireBytes: 0,
+      });
       throw notFound();
     }
     const writerKind = meta[META_WRITER] ?? "";
@@ -158,6 +186,8 @@ export function goRoutes() {
       writerKind,
       bytes: hit.object.size,
       durationMs: 0,
+      r2Ms,
+      wireBytes: hit.object.size,
     });
     const headers = objectHeaders(hit.object);
     const body = cacheAndTee(c, hit.prefix + actionId, hit.object.body, hit.object.size, headers, { writerKind }, undefined, origin);
@@ -173,6 +203,7 @@ export function goRoutes() {
     const prefix = writablePrefix(await layoutOf(c));
     const kind = session.kind;
     const r2Key = prefix + actionId;
+    const r2Start = nowMs();
     const object = await timer(c)("r2-put", () =>
       putStreaming(c, r2Key, {
         [META_WRITER]: kind,
@@ -181,8 +212,17 @@ export function goRoutes() {
         ...(encoding === undefined ? {} : { [META_ENCODING]: encoding }),
       }),
     );
+    const r2Ms = Math.max(0, nowMs() - r2Start);
     invalidateEdgeCache(c, r2Key);
-    recordCacheEvent(c, { protocol: "go", result: "write", writerKind: kind, bytes: object.size, durationMs: 0 });
+    recordCacheEvent(c, {
+      protocol: "go",
+      result: "write",
+      writerKind: kind,
+      bytes: object.size,
+      durationMs: 0,
+      r2Ms,
+      wireBytes: object.size,
+    });
     return c.body(null, 201);
   });
 

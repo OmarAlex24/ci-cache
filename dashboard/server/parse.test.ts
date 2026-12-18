@@ -34,13 +34,23 @@ describe("parseStats", () => {
     assert.equal("hitRate" in stats.totals, false);
   });
 
-  it("reads go and archive from a newer Worker", () => {
+  it("reads go, archive and additive writer-attribution fields from a newer Worker", () => {
     const stats = parseStats({
-      totals: counters(10),
+      totals: {
+        ...counters(10),
+        hitsFromSandbox: 6,
+        hitsFromCiBranch: 2,
+        timeSavedFromSandboxMs: 4000,
+        timeSavedFromMainMs: 1000,
+        bytesReadFromSandbox: 600,
+      },
       byProtocol: { turbo: counters(1), sccache: counters(2), go: counters(3), archive: counters(4) },
     });
     assert.deepEqual(Object.keys(stats.byProtocol), ["turbo", "sccache", "go", "archive"]);
     assert.equal(stats.byProtocol.archive?.hits, 4);
+    assert.equal(stats.totals.hitsFromSandbox, 6);
+    assert.equal(stats.totals.timeSavedFromSandboxMs, 4000);
+    assert.equal(stats.totals.bytesReadFromSandbox, 600);
   });
 
   it("turns garbage into zeros and ignores keys that can't be protocols", () => {
@@ -141,6 +151,45 @@ describe("parseBranches", () => {
     assert.deepEqual(branches[0]?.byProtocol?.sccache, sccache);
     assert.deepEqual(branches[0]?.byProtocol?.archive, archive);
     assert.equal(branches[0]?.byProtocol?.go?.reuseAlert, false, "only a real true raises a protocol's alert");
+  });
+
+  it("parses reuseStatus, partialReuseAlert, and orphans from upgraded Workers while keeping legacy null", () => {
+    assert.equal(parseBranches({ branches: [] }).orphans, null);
+    const parsed = parseBranches({
+      reuseAlertMinWrites: 20,
+      orphans: { mainBranchWrites: 50, mainBranchBytes: 5000, noCiBranches: 2, noCiWrites: 40, noCiBytes: 4000 },
+      branches: [
+        {
+          branch: "feat/partial",
+          sandboxWrites: 30,
+          sandboxWriteBytes: 3000,
+          ciReads: 30,
+          ciHits: 5,
+          ciMisses: 25,
+          ciHitsOnSandboxObjects: 5,
+          reuseAlert: false,
+          partialReuseAlert: true,
+          reuseStatus: "partial",
+          byProtocol: {
+            turbo: {
+              sandboxWrites: 30,
+              ciReads: 30,
+              ciHits: 5,
+              ciMisses: 25,
+              ciHitsOnSandboxObjects: 5,
+              reuseAlert: false,
+              partialReuseAlert: true,
+              reuseStatus: "partial",
+            },
+          },
+        },
+      ],
+    });
+    assert.deepEqual(parsed.orphans, { mainBranchWrites: 50, mainBranchBytes: 5000, noCiBranches: 2, noCiWrites: 40, noCiBytes: 4000 });
+    assert.equal(parsed.branches[0]?.reuseStatus, "partial");
+    assert.equal(parsed.branches[0]?.partialReuseAlert, true);
+    assert.equal(parsed.branches[0]?.byProtocol?.turbo?.reuseStatus, "partial");
+    assert.equal(parsed.branches[0]?.byProtocol?.turbo?.partialReuseAlert, true);
   });
 });
 

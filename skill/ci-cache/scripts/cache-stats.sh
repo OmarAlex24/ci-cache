@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Reads ci-cache metrics for one repo: /v1/stats (hit rates per tier, kind, protocol),
-# /v1/stats/branches (how much of what a sandbox wrote the branch's CI reused), and,
-# with --storage, /v1/stats/storage (exact R2 bytes and objects).
+# Reads ci-cache metrics for one repo: /v1/stats (hit rates, writer attribution, and
+# protocol x kind breakdown), /v1/stats/branches (reuseStatus, reuseAlert, partialReuseAlert,
+# orphans, and KEY + check fingerprint diffs), and, with --storage, /v1/stats/storage.
 #
 #   cache-stats.sh <owner/repo | repoId> [--range 1h|24h|7d|30d|90d] [--branch <name>] [--storage] [--json]
 #
@@ -14,7 +14,7 @@
 set -euo pipefail
 set +x
 
-usage() { sed -n '2,14s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+usage() { sed -n '2,15s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 
 target="" range=7d branch="" json=false storage=false
 while [[ $# -gt 0 ]]; do
@@ -85,24 +85,40 @@ render_stats() {
   jq -r '
     def pct: if . == null then "-" else "\(. * 1000 | round / 10) %" end;
     def mb: "\(. / 1048576 * 10 | round / 10) MB";
-    def row($name; $c): "\($name)\t\($c.requests)\t\($c.hits)\t\($c.hitsFromMain)\t\($c.misses)\t\($c.writes)\t\($c.hitRate | pct)\t\($c.bytesRead | mb)\t\($c.bytesWritten | mb)";
-    "scope\trequests\thits\tfrom-main\tmisses\twrites\thit-rate\tread\twritten",
+    def sec: "\((. // 0) / 1000 | round) s";
+    def row($name; $c): "\($name)\t\($c.requests)\t\($c.hits)\t\($c.hitsFromMain)\t\($c.hitsFromSandbox // 0)\t\($c.misses)\t\($c.writes)\t\($c.hitRate | pct)\t\($c.bytesRead | mb)\t\($c.bytesWritten | mb)\t\($c.timeSavedMs | sec)";
+    "scope\trequests\thits\tfrom-main\tfrom-sandbox\tmisses\twrites\thit-rate\tread\twritten\tsaved",
     row("total"; .totals),
     (.byTier | to_entries[] | select(.value.requests > 0) | row("tier:" + .key; .value)),
     (.byKind | to_entries[] | select(.value.requests > 0) | row("kind:" + .key; .value)),
-    (.byProtocol | to_entries[] | select(.value.requests > 0) | row("protocol:" + .key; .value))
+    (.byProtocol | to_entries[] | select(.value.requests > 0) | row("protocol:" + .key; .value)),
+    ((.byProtocolKind // {}) | to_entries[] | .key as $p | .value | to_entries[] | select(.value.requests > 0) | row("\($p):\(.key)"; .value))
   ' "$tmp/stats.json"
 }
 
 render_branches() {
   jq -r --arg branch "$branch" '
-    # reuseAlert is also true on a branch CI never read (a sandbox-only branch): say so.
-    def ratio: if .sandboxWrites == 0 then "-" elif .ciReads == 0 then "no-ci" else "\(.ciHitsOnSandboxObjects / .sandboxWrites * 1000 | round / 10) %" end;
-    def alerts: [.byProtocol | to_entries[] | select(.value.reuseAlert) | .key] | join(",");
-    def row: "\(.branch)\t\(.sandboxWrites)\t\(.ciReads)\t\(.ciHits)\t\(.ciHitsOnSandboxObjects)\t\(ratio)\t\(.reuseAlert)\t\(alerts)";
+    def ratio:
+      if .sandboxWrites == 0 then "-"
+      elif (.reuseStatus // "") == "unreachable_main" then "main-dead"
+      elif .ciReads == 0 then "no-ci"
+      else "\(.ciHitsOnSandboxObjects / .sandboxWrites * 1000 | round / 10) %" end;
+    def status_col:
+      .reuseStatus // (if .sandboxWrites == 0 then "ci_only" elif .ciReads == 0 then "no_ci" elif .reuseAlert then "alert" else "ok" end);
+    def alerts:
+      [(.byProtocol // {}) | to_entries[] |
+        if .value.reuseAlert then "\(.key):alert"
+        elif .value.partialReuseAlert then "\(.key):partial"
+        else empty end] | join(",");
+    def row: "\(.branch)\t\(status_col)\t\(.sandboxWrites)\t\(.ciReads)\t\(.ciHits)\t\(.ciHitsOnSandboxObjects)\t\(ratio)\t\(.reuseAlert)\t\(.partialReuseAlert // false)\t\(alerts)";
     def keys: (.fingerprintDiff // [])[]? | select(.class == "KEY") | "  KEY \(.item): sandbox=\(.sandbox) ci=\(.ci)";
-    "branch\tsandbox-writes\tci-reads\tci-hits\tci-hits-on-sandbox-objects\treuse\treuseAlert\tprotocol-alerts",
-    (.branches[] | select($branch == "" or .branch == $branch) | row, keys)
+    def checks_summary:
+      [(.fingerprintDiff // [])[]? | select(.class == "check")] as $c |
+      if ($c | length) > 0 then
+        "  check (\($c | length)): " + ([$c[:4][] | "\(.item) (\(.sandbox) vs \(.ci))"] | join("; ")) + (if ($c | length) > 4 then " (+\(($c | length) - 4) more)" else "" end)
+      else empty end;
+    "branch\tstatus\tsandbox-writes\tci-reads\tci-hits\tfrom-sandbox\treuse\talert\tpartial\tprotocol-flags",
+    (.branches[] | select($branch == "" or .branch == $branch) | row, keys, checks_summary)
   ' "$tmp/branches.json"
 }
 
@@ -121,12 +137,21 @@ render_storage() {
 
 table() { if command -v column >/dev/null; then column -t -s $'\t'; else cat; fi; }
 render_stats | table
-echo "time saved (Turbo only): $(jq '.totals.timeSavedMs / 1000 | round' "$tmp/stats.json") s"
+jq -r '
+  def sec: "\((. // 0) / 1000 | round) s";
+  "time saved (Turbo only): total \(.totals.timeSavedMs | sec) (from main: \(.totals.timeSavedFromMainMs | sec), from sandbox: \(.totals.timeSavedFromSandboxMs | sec), from CI branch: \(.totals.timeSavedFromCiBranchMs | sec))"
+' "$tmp/stats.json"
 echo
 render_branches | table
+jq -r '
+  if .orphans != null then
+    def mb: "\(. / 1048576 * 10 | round / 10) MB";
+    "\norphans: main/master dead writes=\(.orphans.mainBranchWrites) (\(.orphans.mainBranchBytes | mb)), no-ci branches=\(.orphans.noCiBranches) (writes=\(.orphans.noCiWrites), \(.orphans.noCiBytes | mb))"
+  else empty end
+' "$tmp/branches.json"
 echo
-echo "reuse = ci-hits-on-sandbox-objects / sandbox-writes (no-ci: CI never read that branch)."
-echo "reuseAlert fires per protocol at >= $(jq .reuseAlertMinWrites "$tmp/branches.json") sandbox writes with 0 reused; KEY lines above enter that stack's cache keys."
+echo "reuse = ci-hits-on-sandbox-objects / sandbox-writes (main-dead: unreachable main writes; no-ci: CI never read that branch)."
+echo "reuseAlert fires per protocol at >= $(jq .reuseAlertMinWrites "$tmp/branches.json") sandbox writes with ciReads > 0 and 0 reused (excluding main/master); partialReuseAlert fires when < 50% reused with >= N CI misses."
 if [[ $storage == true ]]; then
   echo
   echo "storage ($(jq -r .source "$tmp/storage.json"), generated $(jq -r .generatedAt "$tmp/storage.json")):"

@@ -7,7 +7,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 
-import type { BranchRow, Counters, RepoStorage, StorageSource } from "./types.ts";
+import type { BranchRow, Counters, RepoStorage, ReuseStatus, StorageSource } from "./types.ts";
 
 export const ALL = "all";
 /** Ranges the poller stores: 1h feeds the hourly trend, 24h the daily trend. */
@@ -63,6 +63,8 @@ CREATE TABLE IF NOT EXISTS branch_snapshots (
   ci_hits REAL NOT NULL DEFAULT 0,
   ci_hits_on_sandbox REAL NOT NULL DEFAULT 0,
   reuse_alert INTEGER NOT NULL DEFAULT 0,
+  partial_reuse_alert INTEGER NOT NULL DEFAULT 0,
+  reuse_status TEXT,
   protocol_json TEXT,
   fingerprint_diff_json TEXT
 );
@@ -83,9 +85,16 @@ export function openDatabase(file: string): DatabaseSync {
   const db = new DatabaseSync(file);
   db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;");
   db.exec(SCHEMA);
-  // Files from before storage_snapshots.source: CREATE TABLE IF NOT EXISTS doesn't add columns.
+  // Files from before newer columns existed: CREATE TABLE IF NOT EXISTS doesn't add columns.
   const storageColumns = db.prepare(`PRAGMA table_info(storage_snapshots)`).all() as { name: string }[];
   if (!storageColumns.some((c) => c.name === "source")) db.exec(`ALTER TABLE storage_snapshots ADD COLUMN source TEXT`);
+  const branchColumns = db.prepare(`PRAGMA table_info(branch_snapshots)`).all() as { name: string }[];
+  if (!branchColumns.some((c) => c.name === "partial_reuse_alert")) {
+    db.exec(`ALTER TABLE branch_snapshots ADD COLUMN partial_reuse_alert INTEGER NOT NULL DEFAULT 0`);
+  }
+  if (!branchColumns.some((c) => c.name === "reuse_status")) {
+    db.exec(`ALTER TABLE branch_snapshots ADD COLUMN reuse_status TEXT`);
+  }
   return db;
 }
 
@@ -144,8 +153,8 @@ export function insertSnapshot(db: DatabaseSync, s: SnapshotInput): void {
 export function insertBranch(db: DatabaseSync, capturedAt: number, range: StoredRange, repoId: number, b: BranchRow): void {
   db.prepare(
     `INSERT INTO branch_snapshots (captured_at, range, repo_id, branch, sandbox_writes, ci_reads, ci_hits,
-       ci_hits_on_sandbox, reuse_alert, protocol_json, fingerprint_diff_json)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       ci_hits_on_sandbox, reuse_alert, partial_reuse_alert, reuse_status, protocol_json, fingerprint_diff_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     capturedAt,
     range,
@@ -156,6 +165,8 @@ export function insertBranch(db: DatabaseSync, capturedAt: number, range: Stored
     b.ciHits,
     b.ciHitsOnSandboxObjects,
     b.reuseAlert ? 1 : 0,
+    b.partialReuseAlert ? 1 : 0,
+    b.reuseStatus ?? null,
     b.byProtocol ? JSON.stringify(b.byProtocol) : null,
     b.fingerprintDiff ? JSON.stringify(b.fingerprintDiff) : null,
   );
@@ -348,6 +359,8 @@ interface RawBranch {
   ci_hits: number;
   ci_hits_on_sandbox: number;
   reuse_alert: number;
+  partial_reuse_alert: number;
+  reuse_status: ReuseStatus | null;
   protocol_json: string | null;
   fingerprint_diff_json: string | null;
 }
@@ -385,6 +398,8 @@ export function latestBranches(db: DatabaseSync, range: StoredRange, repoId?: nu
     ciHits: r.ci_hits,
     ciHitsOnSandboxObjects: r.ci_hits_on_sandbox,
     reuseAlert: r.reuse_alert === 1,
+    ...(r.partial_reuse_alert === 1 ? { partialReuseAlert: true } : {}),
+    ...(r.reuse_status !== null ? { reuseStatus: r.reuse_status } : {}),
     byProtocol: parseJson(r.protocol_json),
     fingerprintDiff: parseJson(r.fingerprint_diff_json),
   }));

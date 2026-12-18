@@ -696,6 +696,29 @@ describe("session token and middleware", () => {
     expect((await guarded.request("/x", {}, env)).status).toBe(401);
   });
 
+  it("populates src from OIDC workflow claim (capped at 64 chars) and sandbox label, and emits x-ci-cache-colo", async () => {
+    const longWf = `CI-${"x".repeat(80)}`;
+    const oidcRes = await sessionWithOidc(githubClaims({ workflow: longWf }));
+    expect(oidcRes.status).toBe(200);
+    const oidcBody = await oidcRes.json<SessionBody>();
+    const oidcClaims = await verifySession(oidcBody.token, env.SESSION_SECRET, Math.floor(Date.now() / 1000));
+    expect(oidcClaims?.src).toBe(longWf.slice(0, 64));
+
+    // Sandbox session populates src from entry.label and emits x-ci-cache-colo when cf.colo is present
+    const req = new Request("http://localhost/v1/session", {
+      method: "POST",
+      headers: { authorization: `Bearer ${TEST_SANDBOX_KEY}`, "content-type": "application/json" },
+      body: JSON.stringify({ branch: "feature/colo" }),
+    });
+    Object.defineProperty(req, "cf", { value: { colo: "WAW" } });
+    const sbRes = await app.fetch(req, env);
+    expect(sbRes.status).toBe(200);
+    expect(sbRes.headers.get("x-ci-cache-colo")).toBe("WAW");
+    const sbBody = await sbRes.json<SessionBody>();
+    const sbClaims = await verifySession(sbBody.token, env.SESSION_SECRET, Math.floor(Date.now() / 1000));
+    expect(sbClaims?.src).toBe("test");
+  });
+
   it("stays backwards-compatible with v1 tokens without optional fields and rejects invalid optional claims", async () => {
     const { signSession } = await import("../src/session/token.ts");
     const now = Math.floor(Date.now() / 1000);
@@ -713,7 +736,7 @@ describe("session token and middleware", () => {
       exp: now + 60,
     });
 
-    for (const bad of [{ pool: "other" }, { baseBranch: "" }, { hasBoundKeys: "yes" }]) {
+    for (const bad of [{ pool: "other" }, { baseBranch: "" }, { hasBoundKeys: "yes" }, { src: "" }, { src: "a".repeat(65) }]) {
       const token = await signSession(
         {
           v: 1,

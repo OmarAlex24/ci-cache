@@ -28,7 +28,7 @@ import {
   type TierLayout,
 } from "../storage/tiers.ts";
 import { writablePrefix } from "../storage/upload.ts";
-import { timer } from "../timing.ts";
+import { nowMs, timer } from "../timing.ts";
 import type { AppEnv } from "../types.ts";
 import { encodeArchiveKey, MAX_RESTORE_KEYS, validateArchiveKey } from "./keys.ts";
 import { signUploadToken, verifyUploadToken, type UploadMode, type UploadTokenClaims } from "./token.ts";
@@ -331,6 +331,7 @@ async function sameTierDedup(
   input: UploadRequestInput,
   encodedKey: string,
 ): Promise<"deduplicated" | "exists" | null> {
+  const r2Start = nowMs();
   const pointerObject = await timer(c)("r2-hash", () => c.env.CACHE.get(`${writePrefix}hashes/${input.sha256}`));
   if (!pointerObject) return null;
   let pointer: unknown;
@@ -359,7 +360,16 @@ async function sameTierDedup(
   });
   const committed = await timer(c)("r2-put", () => commitManifest(c, writePrefix, manifest, session.kind));
   if (committed === null) return "exists";
-  recordCacheEvent(c, { protocol: "archive", result: "write", writerKind: session.kind, bytes: 0, durationMs: 0 });
+  const r2Ms = Math.max(0, nowMs() - r2Start);
+  recordCacheEvent(c, {
+    protocol: "archive",
+    result: "write",
+    writerKind: session.kind,
+    bytes: 0,
+    durationMs: 0,
+    r2Ms,
+    wireBytes: 0,
+  });
   return "deduplicated";
 }
 
@@ -494,6 +504,7 @@ export function archiveRoutes() {
     const layout = await tierLayout(session, "archive");
     const encodedKey = encodeArchiveKey(input.key);
 
+    const r2Start = nowMs();
     const exact = await exactArchiveHit(c, layout, encodedKey);
     if (exact) return c.json(hitBody(exact.manifest, exact.source, true));
 
@@ -503,7 +514,15 @@ export function archiveRoutes() {
     }
 
     if (!input.lookupOnly) {
-      recordCacheEvent(c, { protocol: "archive", result: "miss", writerKind: "", bytes: 0, durationMs: 0 });
+      recordCacheEvent(c, {
+        protocol: "archive",
+        result: "miss",
+        writerKind: "",
+        bytes: 0,
+        durationMs: 0,
+        r2Ms: Math.max(0, nowMs() - r2Start),
+        wireBytes: 0,
+      });
     }
     return c.json({ hit: false });
   });
@@ -554,7 +573,7 @@ export function archiveRoutes() {
       return c.body(null, range ? 206 : 200, headers);
     }
 
-    const recordBlobHit = (writerKind: string, size: number, offset: number) => {
+    const recordBlobHit = (writerKind: string, size: number, offset: number, r2Ms: number, wireBytes: number) => {
       if (offset === 0 && c.req.header("x-archive-retry") !== "1") {
         recordCacheEvent(c, {
           protocol: "archive",
@@ -562,6 +581,8 @@ export function archiveRoutes() {
           writerKind,
           bytes: size,
           durationMs: 0,
+          r2Ms,
+          wireBytes,
         });
       }
     };
@@ -575,11 +596,12 @@ export function archiveRoutes() {
         const edge = await matchEdgeCache(origin, key, edgeRange);
         if (edge) {
           const edgeMeta = readEdgeMeta(edge);
-          recordBlobHit(edgeMeta.writerKind, edgeMeta.totalSize ?? edgeMeta.contentLength, rangeReq.offset);
+          recordBlobHit(edgeMeta.writerKind, edgeMeta.totalSize ?? edgeMeta.contentLength, rangeReq.offset, 0, edgeMeta.contentLength);
           return c.body(edgeResponseBody(edge), 206, clientHeadersFromEdge(edge));
         }
       }
       let object: R2ObjectBody | null;
+      const r2Start = nowMs();
       try {
         object = await timer(c)(`r2-${source}`, () =>
           c.env.CACHE.get(key, { range: { offset: rangeReq.offset, length: reqLength } }),
@@ -590,6 +612,7 @@ export function archiveRoutes() {
         if (head && rangeReq.offset >= head.size) throw rangeNotSatisfiable();
         throw error;
       }
+      const r2Ms = Math.max(0, nowMs() - r2Start);
       if (!object) throw notFound();
       if (rangeReq.offset >= object.size) {
         safeWaitUntil(c, object.body.cancel());
@@ -602,7 +625,7 @@ export function archiveRoutes() {
         throw rangeNotSatisfiable();
       }
       const writerKind = object.customMetadata?.[META_WRITER] ?? "";
-      recordBlobHit(writerKind, object.size, rangeReq.offset);
+      recordBlobHit(writerKind, object.size, rangeReq.offset, r2Ms, length);
       const headers: Record<string, string> = {
         "content-type": "application/octet-stream",
         "content-length": String(length),
@@ -622,13 +645,15 @@ export function archiveRoutes() {
       const edge = await matchEdgeCache(origin, key);
       if (edge) {
         const edgeMeta = readEdgeMeta(edge);
-        recordBlobHit(edgeMeta.writerKind, edgeMeta.totalSize ?? edgeMeta.contentLength, 0);
+        recordBlobHit(edgeMeta.writerKind, edgeMeta.totalSize ?? edgeMeta.contentLength, 0, 0, edgeMeta.contentLength);
         return c.body(edgeResponseBody(edge), 200, clientHeadersFromEdge(edge));
       }
+      const r2Start = nowMs();
       const object = await timer(c)(`r2-${source}`, () => c.env.CACHE.get(key));
+      const r2Ms = Math.max(0, nowMs() - r2Start);
       if (!object) throw notFound();
       const writerKind = object.customMetadata?.[META_WRITER] ?? "";
-      recordBlobHit(writerKind, object.size, 0);
+      recordBlobHit(writerKind, object.size, 0, r2Ms, object.size);
       const headers: Record<string, string> = {
         "content-type": "application/octet-stream",
         "content-length": String(object.size),
@@ -649,7 +674,9 @@ export function archiveRoutes() {
     }
 
     // Open-ended Range GET (`bytes=start-`): need HEAD first to know total size.
+    const r2Start = nowMs();
     const head = await timer(c)(`r2-${source}`, () => c.env.CACHE.head(key));
+    const headMs = Math.max(0, nowMs() - r2Start);
     if (!head) throw notFound();
     const range = parseRange(rangeHeader!, head.size);
     const edgeRange = range.length <= MAX_EDGE_CACHE_BYTES ? { offset: range.offset, end: range.end } : undefined;
@@ -657,17 +684,19 @@ export function archiveRoutes() {
       const edge = await matchEdgeCache(origin, key, edgeRange);
       if (edge) {
         const edgeMeta = readEdgeMeta(edge);
-        recordBlobHit(edgeMeta.writerKind, edgeMeta.totalSize ?? head.size, range.offset);
+        recordBlobHit(edgeMeta.writerKind, edgeMeta.totalSize ?? head.size, range.offset, headMs, edgeMeta.contentLength);
         return c.body(edgeResponseBody(edge), 206, clientHeadersFromEdge(edge));
       }
     }
+    const getStart = nowMs();
     const object = await timer(c)(`r2-${source}`, () =>
       c.env.CACHE.get(key, { range: { offset: range.offset, length: range.length } }),
     );
+    const r2Ms = headMs + Math.max(0, nowMs() - getStart);
     if (!object) throw notFound();
     const metadata = object.customMetadata ?? head.customMetadata ?? {};
     const writerKind = metadata[META_WRITER] ?? "";
-    recordBlobHit(writerKind, head.size, range.offset);
+    recordBlobHit(writerKind, head.size, range.offset, r2Ms, range.length);
     const headers: Record<string, string> = {
       "content-type": "application/octet-stream",
       "content-length": String(range.length),
@@ -744,6 +773,7 @@ export function archiveRoutes() {
     if (length !== claims.size) throw badRequest("content-length must equal the upload size");
     const session = c.get("session");
     const body = c.req.raw.body ?? new Uint8Array(0);
+    const r2Start = nowMs();
     const object = await timer(c)("r2-put", () =>
       c.env.CACHE.put(claims.blobKey, body, {
         httpMetadata: { contentType: "application/octet-stream" },
@@ -767,7 +797,16 @@ export function archiveRoutes() {
       throw conflict();
     }
     await writeHashPointer(c, writePrefix, manifest);
-    recordCacheEvent(c, { protocol: "archive", result: "write", writerKind: session.kind, bytes: object.size, durationMs: 0 });
+    const r2Ms = Math.max(0, nowMs() - r2Start);
+    recordCacheEvent(c, {
+      protocol: "archive",
+      result: "write",
+      writerKind: session.kind,
+      bytes: object.size,
+      durationMs: 0,
+      r2Ms,
+      wireBytes: object.size,
+    });
     return c.body(null, 201);
   });
 
@@ -791,6 +830,7 @@ export function archiveRoutes() {
   app.post("/v1/archive/uploads/complete", async (c) => {
     const { claims, writePrefix } = await verifiedUpload(c, "multipart");
     const parts = completeParts(await readSmallJson(c, 1024 * 1024), claims.partCount);
+    const r2Start = nowMs();
     const object = await timer(c)("r2-complete", () =>
       c.env.CACHE.resumeMultipartUpload(claims.blobKey, claims.uploadId!).complete(parts),
     );
@@ -820,7 +860,16 @@ export function archiveRoutes() {
       throw conflict();
     }
     await writeHashPointer(c, writePrefix, manifest);
-    recordCacheEvent(c, { protocol: "archive", result: "write", writerKind: session.kind, bytes: object.size, durationMs: 0 });
+    const r2Ms = Math.max(0, nowMs() - r2Start);
+    recordCacheEvent(c, {
+      protocol: "archive",
+      result: "write",
+      writerKind: session.kind,
+      bytes: object.size,
+      durationMs: 0,
+      r2Ms,
+      wireBytes: object.size,
+    });
     return c.body(null, 201);
   });
 

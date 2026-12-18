@@ -13,7 +13,15 @@ import {
   type StoredBranch,
   type StoredStorage,
 } from "./db.ts";
-import { costsOf, hitSplit, relativeChange, reuseOf, sumCounters } from "./metrics.ts";
+import {
+  costsOf,
+  hitSplit,
+  isBranchReuseEligible,
+  isProtocolReuseEligible,
+  relativeChange,
+  reuseOf,
+  sumCounters,
+} from "./metrics.ts";
 import { emptyCounters } from "./parse.ts";
 import {
   KINDS,
@@ -88,12 +96,14 @@ function summarizeProtocols(repos: RepoRows[], branches: StoredBranch[], storage
       counters.set(p, [...(counters.get(p) ?? []), c]);
     }
   }
-  const reuse = new Map<Protocol, { writes: number; hits: number }>();
+  const reuse = new Map<Protocol, { writes: number; clampedHits: number }>();
   for (const b of branches) {
+    if (!isBranchReuseEligible(b)) continue;
     for (const [p, r] of Object.entries(b.byProtocol ?? {})) {
-      const acc = reuse.get(p) ?? { writes: 0, hits: 0 };
+      if (!isProtocolReuseEligible(b, r) || r.sandboxWrites <= 0) continue;
+      const acc = reuse.get(p) ?? { writes: 0, clampedHits: 0 };
       acc.writes += r.sandboxWrites;
-      acc.hits += r.ciHitsOnSandboxObjects;
+      acc.clampedHits += Math.min(r.sandboxWrites, r.ciHitsOnSandboxObjects);
       reuse.set(p, acc);
     }
   }
@@ -108,7 +118,7 @@ function summarizeProtocols(repos: RepoRows[], branches: StoredBranch[], storage
       protocol,
       counters: total,
       hit: hitSplit(total),
-      reuse: r && r.writes > 0 ? Math.min(1, r.hits / r.writes) : null,
+      reuse: r && r.writes > 0 ? r.clampedHits / r.writes : null,
       storageBytes: stored.has(protocol) ? stored.get(protocol)! : null,
     };
   });
@@ -176,7 +186,7 @@ function deltaOf(window: TrendWindow): Delta {
 
 function alertsOf(branches: StoredBranch[], names: Map<number, string | null>): Alert[] {
   return branches
-    .filter((b) => b.reuseAlert)
+    .filter((b) => b.reuseAlert && isBranchReuseEligible(b))
     .map((b) => {
       const diff = b.fingerprintDiff ?? [];
       return {
@@ -186,7 +196,7 @@ function alertsOf(branches: StoredBranch[], names: Map<number, string | null>): 
         sandboxWrites: b.sandboxWrites,
         ciReads: b.ciReads,
         protocols: Object.entries(b.byProtocol ?? {})
-          .filter(([, r]) => r.reuseAlert)
+          .filter(([, r]) => r.reuseAlert && isProtocolReuseEligible(b, r))
           .map(([protocol, r]) => ({ protocol, sandboxWrites: r.sandboxWrites }))
           .sort((x, y) => y.sandboxWrites - x.sandboxWrites || protocolOrder(x.protocol, y.protocol)),
         firstKeyDiff: diff.find((d) => d.class === "KEY") ?? diff[0] ?? null,

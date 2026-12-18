@@ -174,3 +174,66 @@ describe("/v1/fingerprint", () => {
     expect((await get(sandboxMainRo)).status).toBe(404);
   });
 });
+
+describe("/v1/fingerprint/turbo", () => {
+  async function putTurbo(who: Who, body: string, headers: Record<string, string> = {}) {
+    return app.request(
+      "/v1/fingerprint/turbo",
+      {
+        method: "PUT",
+        headers: { authorization: `Bearer ${await sessionToken(who)}`, "content-type": "application/json", ...headers },
+        body,
+      },
+      testEnv,
+    );
+  }
+  async function getTurbo(who: Who) {
+    return app.request("/v1/fingerprint/turbo", { headers: { authorization: `Bearer ${await sessionToken(who)}` } }, testEnv);
+  }
+
+  it("stores sanitized v: 1 Turbo digests under rama/shared/main, enforces validation/size/main-ro, and records no metrics", async () => {
+    const repoId = TEST_REPO_ID + 3000 + n;
+    const branch = fresh("feature/turbo-fp");
+    const digest = JSON.stringify({ v: 1, turboVersion: "2.11.10", tasks: { "app#build": { hash: "abc123", status: "MISS" } } });
+    metrics.length = 0;
+
+    // Sandbox writes branch + shared copies on shared pool
+    const sharedSb: Who = { repoId, tier: "rama", branch, kind: "sandbox", pool: "shared" };
+    expect((await putTurbo(sharedSb, digest)).status).toBe(204);
+    expect(await env.CACHE.head(`ramas/${repoId}/${await branchKey(branch)}/fingerprint/turbo-sandbox`)).not.toBeNull();
+    expect(await env.CACHE.head(`ramas/${repoId}/${await sharedPoolKey()}/fingerprint/turbo-sandbox`)).not.toBeNull();
+
+    // Branch CI reads own sandbox digest; another branch in shared pool falls back to shared
+    const ciOwn = await getTurbo({ repoId, tier: "rama", branch, kind: "ci", pool: "shared" });
+    expect(ciOwn.status).toBe(200);
+    expect(ciOwn.headers.get("content-type")).toContain("application/json");
+    expect(ciOwn.headers.get("x-fingerprint-kind")).toBe("sandbox");
+    expect(ciOwn.headers.get("x-fingerprint-source")).toBe("branch");
+    expect(await ciOwn.json()).toMatchObject({ v: 1, turboVersion: "2.11.10" });
+
+    const ciShared = await getTurbo({ repoId, tier: "rama", branch: fresh("feature/other"), kind: "ci", pool: "shared" });
+    expect(ciShared.status).toBe(200);
+    expect(ciShared.headers.get("x-fingerprint-source")).toBe("shared");
+
+    // Main CI writes main/<repoId>/fingerprint/turbo-ci; sandbox reads it as fallback
+    const mainDigest = JSON.stringify({ v: 1, turboVersion: "2.11.10", tasks: {} });
+    expect((await putTurbo({ ...main, repoId }, mainDigest)).status).toBe(204);
+    expect(await env.CACHE.head(`main/${repoId}/fingerprint/turbo-ci`)).not.toBeNull();
+    const sbFromMain = await getTurbo({ repoId, tier: "rama", branch: fresh("feature/new"), kind: "sandbox" });
+    expect(sbFromMain.status).toBe(200);
+    expect(sbFromMain.headers.get("x-fingerprint-kind")).toBe("ci");
+    expect(sbFromMain.headers.get("x-fingerprint-source")).toBe("main");
+
+    // main-ro cannot write; invalid JSON or v !== 1 gets 400; > 64KB gets 413; unauth gets 401
+    expect((await putTurbo({ ...mainRo, repoId }, digest)).status).toBe(403);
+    expect((await putTurbo(sharedSb, "")).status).toBe(400);
+    expect((await putTurbo(sharedSb, "{not-json")).status).toBe(400);
+    expect((await putTurbo(sharedSb, JSON.stringify({ v: 2 }))).status).toBe(400);
+    expect((await putTurbo(sharedSb, JSON.stringify([]))).status).toBe(400);
+    expect((await putTurbo(sharedSb, JSON.stringify({ v: 1, pad: "x".repeat(MAX_FINGERPRINT_BYTES) }))).status).toBe(413);
+    expect((await app.request("/v1/fingerprint/turbo", {}, testEnv)).status).toBe(401);
+
+    // Fingerprints never record AE metrics
+    expect(metrics).toEqual([]);
+  });
+});

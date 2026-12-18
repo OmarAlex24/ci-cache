@@ -16,11 +16,29 @@ export type Kind = (typeof KINDS)[number];
 export interface Counters {
   hits: number;
   hitsFromMain: number;
+  hitsFromSandbox?: number;
+  hitsFromCiBranch?: number;
   misses: number;
   writes: number;
   bytesRead: number;
+  bytesReadFromSandbox?: number;
+  bytesReadFromMain?: number;
+  bytesReadFromCiBranch?: number;
   bytesWritten: number;
   timeSavedMs: number;
+  timeSavedFromSandboxMs?: number;
+  timeSavedFromMainMs?: number;
+  timeSavedFromCiBranchMs?: number;
+}
+
+export type ReuseStatus = "unreachable_main" | "no_ci" | "ci_only" | "low_volume" | "alert" | "partial" | "ok";
+
+export interface BranchOrphans {
+  mainBranchWrites: number;
+  mainBranchBytes: number;
+  noCiBranches: number;
+  noCiWrites: number;
+  noCiBytes: number;
 }
 
 export type DiffClass = "KEY" | "check" | "info";
@@ -36,20 +54,36 @@ export interface FingerprintDiffEntry {
 /** One protocol on one branch, as /v1/stats/branches reports it. */
 export interface BranchProtocolReuse {
   sandboxWrites: number;
+  sandboxWriteBytes?: number;
   ciReads: number;
   ciHits: number;
+  ciMisses?: number;
+  ciHitsFromMain?: number;
+  ciHitsFromCiBranch?: number;
   ciHitsOnSandboxObjects: number;
+  ciTimeSavedMs?: number;
+  ciTimeSavedFromSandboxMs?: number;
   /** This protocol's sandbox wrote at least reuseAlertMinWrites objects and CI hit none of them. */
   reuseAlert: boolean;
+  partialReuseAlert?: boolean;
+  reuseStatus?: ReuseStatus;
 }
 
 export interface BranchRow {
   branch: string;
   sandboxWrites: number;
+  sandboxWriteBytes?: number;
   ciReads: number;
   ciHits: number;
+  ciMisses?: number;
+  ciHitsFromMain?: number;
+  ciHitsFromCiBranch?: number;
   ciHitsOnSandboxObjects: number;
+  ciTimeSavedMs?: number;
+  ciTimeSavedFromSandboxMs?: number;
   reuseAlert: boolean;
+  partialReuseAlert?: boolean;
+  reuseStatus?: ReuseStatus;
   /** Null on Workers that don't break branches down by protocol. */
   byProtocol: Record<Protocol, BranchProtocolReuse> | null;
   /** Null when the Worker sent no diff (older Worker, or no fingerprints on both sides). */

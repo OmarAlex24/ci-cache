@@ -233,6 +233,508 @@ for m in sorted(missed, key=lambda x: (-x["d"], x["id"]))[:5]:
   fi
 }
 
+# Builds a sanitized v: 1 Turbo run digest JSON from .turbo/runs/*.json files.
+# Never stores raw env values (secret-named keys -> "<redacted-set>", others -> 16-hex SHA-256),
+# and strips user, repoPath, command, cliArguments, expandedOutputs, and logFile.
+turbo_digest_build() { # <workdir> <min_start_ms> <out_file> <json files...>
+  local workdir_arg=$1 min_start=$2 out_file=$3
+  shift 3
+  local scm_sha=""
+  if command -v git >/dev/null 2>&1 && git -C "$workdir_arg" rev-parse --verify -q HEAD >/dev/null 2>&1; then
+    local head_sha head2_sha
+    head_sha=$(git -C "$workdir_arg" rev-parse HEAD 2>/dev/null || true)
+    scm_sha=$head_sha
+    if [[ ${GITHUB_EVENT_NAME:-} == pull_request ]]; then
+      head2_sha=$(git -C "$workdir_arg" rev-parse --verify -q HEAD^2 2>/dev/null || true)
+      if [[ -n $head2_sha ]]; then
+        local t1 t2
+        t1=$(git -C "$workdir_arg" rev-parse 'HEAD^{tree}' 2>/dev/null || true)
+        t2=$(git -C "$workdir_arg" rev-parse 'HEAD^2^{tree}' 2>/dev/null || true)
+        if [[ -n $t1 && $t1 == "$t2" ]]; then
+          scm_sha=$head2_sha
+        fi
+      fi
+    fi
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$min_start" "$scm_sha" "$out_file" "$@" <<'PY'
+import hashlib, json, re, sys
+
+min_start = int(sys.argv[1])
+git_sha = sys.argv[2] or None
+out_file = sys.argv[3]
+files = sys.argv[4:]
+
+SECRET_RE = re.compile(r"token|key|secret|passw|credential|auth|cookie|private|dsn", re.I)
+HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
+
+def sha16(s):
+    return hashlib.sha256(s.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+def short_hash(v):
+    if not isinstance(v, str) or v == "":
+        return ""
+    if HEX_RE.match(v):
+        return v[:16].lower()
+    return sha16(v)
+
+def sanitize_env(items):
+    out = {}
+    if not isinstance(items, list):
+        return out
+    for raw in items:
+        if not isinstance(raw, str) or "=" not in raw:
+            continue
+        name, val = raw.split("=", 1)
+        if not name:
+            continue
+        if SECRET_RE.search(name):
+            out[name] = "<redacted-set>" if val != "" else ""
+        else:
+            out[name] = sha16(val) if val != "" else ""
+    return dict(sorted(out.items()))
+
+def dur(e):
+    d = int((e or {}).get("endTime") or 0) - int((e or {}).get("startTime") or 0)
+    return d if d > 0 else 0
+
+raw_runs = []
+for f in files:
+    with open(f, encoding="utf-8") as fp:
+        raw_runs.append(json.load(fp))
+
+runs = [r for r in raw_runs if min_start <= 0 or int((r.get("execution") or {}).get("startTime") or 0) >= min_start]
+runs.sort(key=lambda r: int((r.get("execution") or {}).get("startTime") or 0))
+if not runs:
+    sys.exit(1)
+
+latest = runs[-1]
+gci = latest.get("globalCacheInputs") or {}
+genv = gci.get("environmentVariables") or {}
+gfiles_raw = gci.get("files") if isinstance(gci.get("files"), dict) else {}
+gfiles = {str(k): short_hash(str(v)) for k, v in sorted(gfiles_raw.items()) if isinstance(k, str)}
+global_env_cfg = sanitize_env(genv.get("configured"))
+global_env_inf = sanitize_env(genv.get("inferred"))
+raw_global_hash = latest.get("globalHash") or gci.get("globalHash") or ""
+if raw_global_hash:
+    global_hash = short_hash(str(raw_global_hash))
+else:
+    canon = json.dumps({
+        "ext": short_hash(gci.get("hashOfExternalDependencies") or ""),
+        "int": short_hash(gci.get("hashOfInternalDependencies") or ""),
+        "files": gfiles,
+        "cfg": global_env_cfg,
+        "inf": global_env_inf,
+    }, sort_keys=True, separators=(",", ":"))
+    global_hash = sha16(canon)
+
+scm_from_run = None
+scm_obj = latest.get("scmState") or latest.get("scm")
+if isinstance(scm_obj, dict) and isinstance(scm_obj.get("sha"), str) and scm_obj.get("sha"):
+    scm_from_run = scm_obj["sha"][:40]
+
+tasks = {}
+for run in runs:
+    for t in (run.get("tasks") or []):
+        if not isinstance(t, dict):
+            continue
+        tid = t.get("taskId")
+        if not isinstance(tid, str) or not tid:
+            continue
+        cache = t.get("cache") or {}
+        status = cache.get("status")
+        if status not in ("HIT", "MISS"):
+            status = "UNKNOWN"
+        source = None
+        if status == "HIT":
+            if cache.get("source") == "REMOTE" or (cache.get("remote") is True and cache.get("local") is not True):
+                source = "REMOTE"
+            else:
+                source = "LOCAL"
+        rtd = t.get("resolvedTaskDefinition") or {}
+        cacheable = rtd.get("cache") is not False
+        inputs = t.get("inputs") if isinstance(t.get("inputs"), dict) else {}
+        if inputs:
+            inputs_canon = "\n".join(f"{k}={inputs[k]}" for k in sorted(inputs.keys()))
+            inputs_hash = sha16(inputs_canon)
+        else:
+            inputs_hash = ""
+        tenv = t.get("environmentVariables") or {}
+        deps = sorted({str(d) for d in (t.get("dependencies") or []) if isinstance(d, str) and d})
+        tasks[tid] = {
+            "hash": str(t.get("hash") or "")[:32],
+            "status": status,
+            "source": source,
+            "cacheable": cacheable,
+            "durationMs": dur(t.get("execution")),
+            "hashOfExternalDependencies": short_hash(t.get("hashOfExternalDependencies") or ""),
+            "inputsHash": inputs_hash,
+            "inputsCount": len(inputs),
+            "dependencies": deps,
+            "framework": str(t.get("framework") or "")[:64],
+            "envConfigured": sanitize_env(tenv.get("configured")),
+            "envInferred": sanitize_env(tenv.get("inferred")),
+        }
+
+digest = {
+    "v": 1,
+    "turboVersion": str(latest.get("turboVersion") or "")[:32],
+    "envMode": str(latest.get("envMode") or "")[:16],
+    "frameworkInference": latest.get("frameworkInference") if isinstance(latest.get("frameworkInference"), bool) else None,
+    "scmSha": scm_from_run or git_sha,
+    "global": {
+        "hash": global_hash,
+        "hashOfExternalDependencies": short_hash(gci.get("hashOfExternalDependencies") or ""),
+        "hashOfInternalDependencies": short_hash(gci.get("hashOfInternalDependencies") or ""),
+        "files": gfiles,
+        "envConfigured": global_env_cfg,
+        "envInferred": global_env_inf,
+    },
+    "tasks": dict(sorted(tasks.items())),
+}
+
+def encode(obj):
+    return json.dumps(obj, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+
+payload = encode(digest)
+MAX_BYTES = 60 * 1024
+if len(payload) > MAX_BYTES and len(digest["global"]["files"]) > 64:
+    digest["global"]["files"] = dict(list(digest["global"]["files"].items())[:64])
+    payload = encode(digest)
+if len(payload) > MAX_BYTES:
+    # Keep missed tasks first, then slowest tasks, until safely under 60 KiB.
+    ordered = sorted(
+        digest["tasks"].items(),
+        key=lambda kv: (0 if (kv[1]["status"] != "HIT" and kv[1]["cacheable"]) else 1, -kv[1]["durationMs"], kv[0]),
+    )
+    kept = {}
+    for tid, info in ordered:
+        kept[tid] = info
+        digest["tasks"] = kept
+        if len(encode(digest)) > MAX_BYTES:
+            del kept[tid]
+            break
+    digest["tasks"] = dict(sorted(kept.items()))
+    payload = encode(digest)
+
+with open(out_file, "wb") as fp:
+    fp.write(payload)
+PY
+  elif command -v node >/dev/null 2>&1; then
+    node - "$min_start" "$scm_sha" "$out_file" "$@" <<'JS'
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+
+const minStart = Number(process.argv[2] || 0);
+const gitSha = process.argv[3] || null;
+const outFile = process.argv[4];
+const files = process.argv.slice(5);
+const SECRET_RE = /token|key|secret|passw|credential|auth|cookie|private|dsn/i;
+const HEX_RE = /^[0-9a-fA-F]+$/;
+
+const sha16 = (s) => crypto.createHash("sha256").update(String(s)).digest("hex").slice(0, 16);
+const shortHash = (v) => (typeof v !== "string" || v === "" ? "" : HEX_RE.test(v) ? v.slice(0, 16).toLowerCase() : sha16(v));
+const sanitizeEnv = (items) => {
+  const out = {};
+  if (!Array.isArray(items)) return out;
+  for (const raw of items) {
+    if (typeof raw !== "string") continue;
+    const eq = raw.indexOf("=");
+    if (eq <= 0) continue;
+    const name = raw.slice(0, eq);
+    const val = raw.slice(eq + 1);
+    out[name] = SECRET_RE.test(name) ? (val !== "" ? "<redacted-set>" : "") : (val !== "" ? sha16(val) : "");
+  }
+  return Object.fromEntries(Object.keys(out).sort().map((k) => [k, out[k]]));
+};
+const dur = (e) => {
+  const d = Number(e?.endTime || 0) - Number(e?.startTime || 0);
+  return d > 0 ? d : 0;
+};
+
+const rawRuns = files.map((f) => JSON.parse(fs.readFileSync(f, "utf8")));
+const runs = rawRuns
+  .filter((r) => minStart <= 0 || Number(r?.execution?.startTime || 0) >= minStart)
+  .sort((a, b) => Number(a?.execution?.startTime || 0) - Number(b?.execution?.startTime || 0));
+if (runs.length === 0) process.exit(1);
+
+const latest = runs[runs.length - 1];
+const gci = latest.globalCacheInputs || {};
+const genv = gci.environmentVariables || {};
+const gfilesRaw = gci.files && typeof gci.files === "object" ? gci.files : {};
+const gfiles = Object.fromEntries(Object.keys(gfilesRaw).sort().map((k) => [k, shortHash(String(gfilesRaw[k]))]));
+const globalEnvCfg = sanitizeEnv(genv.configured);
+const globalEnvInf = sanitizeEnv(genv.inferred);
+const rawGlobalHash = latest.globalHash || gci.globalHash || "";
+const globalHash = rawGlobalHash
+  ? shortHash(String(rawGlobalHash))
+  : sha16(JSON.stringify({
+      ext: shortHash(gci.hashOfExternalDependencies || ""),
+      int: shortHash(gci.hashOfInternalDependencies || ""),
+      files: gfiles,
+      cfg: globalEnvCfg,
+      inf: globalEnvInf,
+    }));
+
+const scmObj = latest.scmState || latest.scm;
+const scmFromRun = scmObj && typeof scmObj.sha === "string" && scmObj.sha ? scmObj.sha.slice(0, 40) : null;
+
+const tasks = {};
+for (const run of runs) {
+  for (const t of run.tasks || []) {
+    if (!t || typeof t !== "object" || typeof t.taskId !== "string" || !t.taskId) continue;
+    const cache = t.cache || {};
+    const status = cache.status === "HIT" || cache.status === "MISS" ? cache.status : "UNKNOWN";
+    let source = null;
+    if (status === "HIT") {
+      source = cache.source === "REMOTE" || (cache.remote === true && cache.local !== true) ? "REMOTE" : "LOCAL";
+    }
+    const cacheable = t.resolvedTaskDefinition?.cache !== false;
+    const inputs = t.inputs && typeof t.inputs === "object" ? t.inputs : {};
+    const inputKeys = Object.keys(inputs).sort();
+    const inputsHash = inputKeys.length > 0 ? sha16(inputKeys.map((k) => `${k}=${inputs[k]}`).join("\n")) : "";
+    const tenv = t.environmentVariables || {};
+    const deps = [...new Set((t.dependencies || []).filter((d) => typeof d === "string" && d))].sort();
+    tasks[t.taskId] = {
+      hash: String(t.hash || "").slice(0, 32),
+      status,
+      source,
+      cacheable,
+      durationMs: dur(t.execution),
+      hashOfExternalDependencies: shortHash(t.hashOfExternalDependencies || ""),
+      inputsHash,
+      inputsCount: inputKeys.length,
+      dependencies: deps,
+      framework: String(t.framework || "").slice(0, 64),
+      envConfigured: sanitizeEnv(tenv.configured),
+      envInferred: sanitizeEnv(tenv.inferred),
+    };
+  }
+}
+
+const digest = {
+  v: 1,
+  turboVersion: String(latest.turboVersion || "").slice(0, 32),
+  envMode: String(latest.envMode || "").slice(0, 16),
+  frameworkInference: typeof latest.frameworkInference === "boolean" ? latest.frameworkInference : null,
+  scmSha: scmFromRun || gitSha,
+  global: {
+    hash: globalHash,
+    hashOfExternalDependencies: shortHash(gci.hashOfExternalDependencies || ""),
+    hashOfInternalDependencies: shortHash(gci.hashOfInternalDependencies || ""),
+    files: gfiles,
+    envConfigured: globalEnvCfg,
+    envInferred: globalEnvInf,
+  },
+  tasks: Object.fromEntries(Object.keys(tasks).sort().map((k) => [k, tasks[k]])),
+};
+
+const MAX_BYTES = 60 * 1024;
+let payload = Buffer.from(JSON.stringify(digest), "utf8");
+if (payload.byteLength > MAX_BYTES && Object.keys(digest.global.files).length > 64) {
+  digest.global.files = Object.fromEntries(Object.entries(digest.global.files).slice(0, 64));
+  payload = Buffer.from(JSON.stringify(digest), "utf8");
+}
+if (payload.byteLength > MAX_BYTES) {
+  const ordered = Object.entries(digest.tasks).sort((a, b) => {
+    const am = a[1].status !== "HIT" && a[1].cacheable ? 0 : 1;
+    const bm = b[1].status !== "HIT" && b[1].cacheable ? 0 : 1;
+    return am - bm || b[1].durationMs - a[1].durationMs || a[0].localeCompare(b[0]);
+  });
+  const kept = {};
+  for (const [tid, info] of ordered) {
+    kept[tid] = info;
+    digest.tasks = kept;
+    if (Buffer.byteLength(JSON.stringify(digest), "utf8") > MAX_BYTES) {
+      delete kept[tid];
+      break;
+    }
+  }
+  digest.tasks = Object.fromEntries(Object.keys(kept).sort().map((k) => [k, kept[k]]));
+  payload = Buffer.from(JSON.stringify(digest), "utf8");
+}
+fs.writeFileSync(outFile, payload);
+JS
+  else
+    return 1
+  fi
+}
+
+# Classifies missed cacheable CI tasks against a sandbox v: 1 Turbo digest in causality order:
+#   (1) sandbox never ran task
+#   (2) commit/rebase SHA drift
+#   (3) global hash/version/env/file/lockfile drift (naming exact differing env var/file)
+#   (4) upstream dependency cascade
+#   (5) task env drift (or task external deps / framework drift)
+#   (6) package file input drift
+# Emits TSV: `TASK\ttaskId\tdurationMs\tcause` (up to 10 slowest) and optional `MORE\tcount`.
+turbo_miss_causes() { # <ci_digest_json> <sandbox_digest_json>
+  local ci_file=$1 sb_file=$2
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$ci_file" "$sb_file" <<'PY'
+import json, sys
+
+with open(sys.argv[1], encoding="utf-8") as fp:
+    ci = json.load(fp)
+with open(sys.argv[2], encoding="utf-8") as fp:
+    sb = json.load(fp)
+if not isinstance(ci, dict) or not isinstance(sb, dict) or ci.get("v") != 1 or sb.get("v") != 1:
+    sys.exit(1)
+
+ci_tasks = ci.get("tasks") if isinstance(ci.get("tasks"), dict) else {}
+sb_tasks = sb.get("tasks") if isinstance(sb.get("tasks"), dict) else {}
+missed = [
+    (tid, t) for tid, t in ci_tasks.items()
+    if isinstance(t, dict) and t.get("status") != "HIT" and t.get("cacheable") is not False
+]
+if not missed:
+    sys.exit(0)
+
+def map_diffs(a, b):
+    a = a if isinstance(a, dict) else {}
+    b = b if isinstance(b, dict) else {}
+    return sorted({k for k in set(a.keys()) | set(b.keys()) if a.get(k, "") != b.get(k, "")})
+
+def fmt_list(items, cap=6):
+    if len(items) <= cap:
+        return ", ".join(items)
+    return ", ".join(items[:cap]) + f" (+{len(items) - cap} more)"
+
+ci_g = ci.get("global") if isinstance(ci.get("global"), dict) else {}
+sb_g = sb.get("global") if isinstance(sb.get("global"), dict) else {}
+
+global_diffs = []
+if (sb.get("turboVersion") or "") != (ci.get("turboVersion") or ""):
+    global_diffs.append(f"turboVersion ({sb.get('turboVersion') or '?'} vs {ci.get('turboVersion') or '?'})")
+if (sb.get("envMode") or "") != (ci.get("envMode") or ""):
+    global_diffs.append(f"envMode ({sb.get('envMode') or '?'} vs {ci.get('envMode') or '?'})")
+if sb.get("frameworkInference") is not None and ci.get("frameworkInference") is not None and sb.get("frameworkInference") != ci.get("frameworkInference"):
+    global_diffs.append(f"frameworkInference ({sb.get('frameworkInference')} vs {ci.get('frameworkInference')})")
+genv_diff = sorted(set(map_diffs(sb_g.get("envConfigured"), ci_g.get("envConfigured"))) | set(map_diffs(sb_g.get("envInferred"), ci_g.get("envInferred"))))
+if genv_diff:
+    global_diffs.append("global env: " + fmt_list(genv_diff))
+gfiles_diff = map_diffs(sb_g.get("files"), ci_g.get("files"))
+if gfiles_diff:
+    global_diffs.append("global files: " + fmt_list(gfiles_diff))
+if (sb_g.get("hashOfExternalDependencies") or "") != (ci_g.get("hashOfExternalDependencies") or ""):
+    global_diffs.append("lockfile / global external deps")
+if (sb_g.get("hashOfInternalDependencies") or "") != (ci_g.get("hashOfInternalDependencies") or ""):
+    global_diffs.append("global internal deps")
+if not global_diffs and (sb_g.get("hash") or "") != (ci_g.get("hash") or ""):
+    global_diffs.append("global hash")
+
+ci_sha = ci.get("scmSha") or ""
+sb_sha = sb.get("scmSha") or ""
+sha_drift = bool(ci_sha and sb_sha and ci_sha != sb_sha)
+
+def classify(tid, ct):
+    if tid not in sb_tasks or not isinstance(sb_tasks[tid], dict):
+        return "sandbox never ran task"
+    st = sb_tasks[tid]
+    if ct.get("hash") and ct.get("hash") == st.get("hash"):
+        return "same task hash as sandbox (not found in remote cache)"
+    if sha_drift:
+        return f"commit/rebase SHA drift (sandbox {sb_sha[:7]} vs ci {ci_sha[:7]})"
+    if global_diffs:
+        return "global drift: " + "; ".join(global_diffs)
+    deps = [d for d in (ct.get("dependencies") or []) if isinstance(d, str)]
+    cascaded = [
+        d for d in deps
+        if d in ci_tasks and (d not in sb_tasks or ci_tasks[d].get("hash") != sb_tasks[d].get("hash"))
+    ]
+    if cascaded:
+        return "upstream dependency cascade (" + fmt_list(sorted(cascaded), 4) + ")"
+    tenv_diff = sorted(set(map_diffs(st.get("envConfigured"), ct.get("envConfigured"))) | set(map_diffs(st.get("envInferred"), ct.get("envInferred"))))
+    if tenv_diff:
+        return "task env drift (" + fmt_list(tenv_diff) + ")"
+    if (st.get("hashOfExternalDependencies") or "") != (ct.get("hashOfExternalDependencies") or ""):
+        return "task external deps drift"
+    if (st.get("framework") or "") != (ct.get("framework") or ""):
+        return f"framework drift ({st.get('framework') or 'none'} vs {ct.get('framework') or 'none'})"
+    if (st.get("inputsHash") or "") != (ct.get("inputsHash") or "") or st.get("inputsCount") != ct.get("inputsCount"):
+        return f"package file input drift (inputsHash differs; sandbox {st.get('inputsCount', 0)} vs ci {ct.get('inputsCount', 0)} files)"
+    return "task hash differs (compare turbo --dry=json)"
+
+missed.sort(key=lambda kv: (-int(kv[1].get("durationMs") or 0), kv[0]))
+for tid, ct in missed[:10]:
+    cause = classify(tid, ct).replace("\t", " ").replace("\n", " ")
+    print("TASK", tid, int(ct.get("durationMs") or 0), cause, sep="\t")
+if len(missed) > 10:
+    print("MORE", len(missed) - 10, sep="\t")
+PY
+  elif command -v node >/dev/null 2>&1; then
+    node - "$ci_file" "$sb_file" <<'JS'
+const fs = require("node:fs");
+const ci = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const sb = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
+if (!ci || !sb || ci.v !== 1 || sb.v !== 1) process.exit(1);
+
+const ciTasks = ci.tasks && typeof ci.tasks === "object" ? ci.tasks : {};
+const sbTasks = sb.tasks && typeof sb.tasks === "object" ? sb.tasks : {};
+const missed = Object.entries(ciTasks).filter(([, t]) => t && t.status !== "HIT" && t.cacheable !== false);
+if (missed.length === 0) process.exit(0);
+
+const mapDiffs = (a, b) => {
+  const oa = a && typeof a === "object" ? a : {};
+  const ob = b && typeof b === "object" ? b : {};
+  return [...new Set([...Object.keys(oa), ...Object.keys(ob)])]
+    .filter((k) => (oa[k] || "") !== (ob[k] || ""))
+    .sort();
+};
+const fmtList = (items, cap = 6) =>
+  items.length <= cap ? items.join(", ") : `${items.slice(0, cap).join(", ")} (+${items.length - cap} more)`;
+
+const ciG = ci.global || {};
+const sbG = sb.global || {};
+const globalDiffs = [];
+if ((sb.turboVersion || "") !== (ci.turboVersion || "")) globalDiffs.push(`turboVersion (${sb.turboVersion || "?"} vs ${ci.turboVersion || "?"})`);
+if ((sb.envMode || "") !== (ci.envMode || "")) globalDiffs.push(`envMode (${sb.envMode || "?"} vs ${ci.envMode || "?"})`);
+if (sb.frameworkInference != null && ci.frameworkInference != null && sb.frameworkInference !== ci.frameworkInference) {
+  globalDiffs.push(`frameworkInference (${sb.frameworkInference} vs ${ci.frameworkInference})`);
+}
+const genvDiff = [...new Set([...mapDiffs(sbG.envConfigured, ciG.envConfigured), ...mapDiffs(sbG.envInferred, ciG.envInferred)])].sort();
+if (genvDiff.length > 0) globalDiffs.push(`global env: ${fmtList(genvDiff)}`);
+const gfilesDiff = mapDiffs(sbG.files, ciG.files);
+if (gfilesDiff.length > 0) globalDiffs.push(`global files: ${fmtList(gfilesDiff)}`);
+if ((sbG.hashOfExternalDependencies || "") !== (ciG.hashOfExternalDependencies || "")) globalDiffs.push("lockfile / global external deps");
+if ((sbG.hashOfInternalDependencies || "") !== (ciG.hashOfInternalDependencies || "")) globalDiffs.push("global internal deps");
+if (globalDiffs.length === 0 && (sbG.hash || "") !== (ciG.hash || "")) globalDiffs.push("global hash");
+
+const ciSha = ci.scmSha || "";
+const sbSha = sb.scmSha || "";
+const shaDrift = Boolean(ciSha && sbSha && ciSha !== sbSha);
+
+function classify(tid, ct) {
+  const st = sbTasks[tid];
+  if (!st || typeof st !== "object") return "sandbox never ran task";
+  if (ct.hash && ct.hash === st.hash) return "same task hash as sandbox (not found in remote cache)";
+  if (shaDrift) return `commit/rebase SHA drift (sandbox ${sbSha.slice(0, 7)} vs ci ${ciSha.slice(0, 7)})`;
+  if (globalDiffs.length > 0) return `global drift: ${globalDiffs.join("; ")}`;
+  const deps = Array.isArray(ct.dependencies) ? ct.dependencies : [];
+  const cascaded = deps.filter((d) => ciTasks[d] && (!sbTasks[d] || ciTasks[d].hash !== sbTasks[d].hash)).sort();
+  if (cascaded.length > 0) return `upstream dependency cascade (${fmtList(cascaded, 4)})`;
+  const tenvDiff = [...new Set([...mapDiffs(st.envConfigured, ct.envConfigured), ...mapDiffs(st.envInferred, ct.envInferred)])].sort();
+  if (tenvDiff.length > 0) return `task env drift (${fmtList(tenvDiff)})`;
+  if ((st.hashOfExternalDependencies || "") !== (ct.hashOfExternalDependencies || "")) return "task external deps drift";
+  if ((st.framework || "") !== (ct.framework || "")) return `framework drift (${st.framework || "none"} vs ${ct.framework || "none"})`;
+  if ((st.inputsHash || "") !== (ct.inputsHash || "") || st.inputsCount !== ct.inputsCount) {
+    return `package file input drift (inputsHash differs; sandbox ${st.inputsCount ?? 0} vs ci ${ct.inputsCount ?? 0} files)`;
+  }
+  return "task hash differs (compare turbo --dry=json)";
+}
+
+missed.sort((a, b) => (Number(b[1].durationMs || 0) - Number(a[1].durationMs || 0)) || a[0].localeCompare(b[0]));
+for (const [tid, ct] of missed.slice(0, 10)) {
+  const cause = classify(tid, ct).replace(/[\t\r\n]+/g, " ");
+  console.log(["TASK", tid, Number(ct.durationMs || 0), cause].join("\t"));
+}
+if (missed.length > 10) console.log(["MORE", missed.length - 10].join("\t"));
+JS
+  else
+    return 1
+  fi
+}
+
 # Milliseconds as "850 ms", "12.3 s" or "4 min 05 s".
 duration() { # <ms>
   awk -v ms="$1" 'BEGIN {
@@ -370,6 +872,7 @@ fi
 turbo_row="no turbo run summaries found (the setup action exports TURBO_RUN_SUMMARY=true; with an older pin, add --summarize to turbo run)"
 turbo_breakdown=""
 turbo_redflags=""
+turbo_causes=""
 runs=()
 while IFS= read -r file; do
   [[ -n $file ]] || continue
@@ -455,6 +958,56 @@ if ((${#runs[@]} > 0)); then
         for flag in "${flags[@]}"; do
           turbo_redflags+="$flag"$'\n'
         done
+      fi
+
+      # Build sanitized v: 1 Turbo digest, upload (tier != main-ro), and attribute misses vs sandbox (tier == rama).
+      turbo_api_url=${CI_CACHE_URL:-${TURBO_API:-}}
+      turbo_api_url=${turbo_api_url%/}
+      turbo_api_token=${CI_CACHE_TOKEN:-${TURBO_TOKEN:-}}
+      if [[ -n $turbo_api_url && -n $turbo_api_token ]]; then
+        ci_digest_file=$(mktemp)
+        tmp_files+=("$ci_digest_file")
+        if turbo_digest_build "$workdir" "$started_at_ms" "$ci_digest_file" "${runs[@]}" 2>/dev/null && [[ -s $ci_digest_file ]]; then
+          if [[ $tier != main-ro ]]; then
+            # Refuse to upload if any credential or URL somehow appeared in the digest.
+            if ! grep -qF -- "$turbo_api_token" "$ci_digest_file" 2>/dev/null &&
+               ! grep -qF -- "$turbo_api_url" "$ci_digest_file" 2>/dev/null &&
+               ! grep -qE '(sk|rk)_[A-Za-z0-9_-]+' "$ci_digest_file" 2>/dev/null; then
+              printf 'Authorization: Bearer %s\n' "$turbo_api_token" |
+                curl -sS --connect-timeout 5 --max-time 8 -X PUT \
+                  -H @- -H 'content-type: application/json; charset=utf-8' --data-binary "@$ci_digest_file" \
+                  -o /dev/null "$turbo_api_url/v1/fingerprint/turbo" 2>/dev/null || true
+            fi
+          fi
+          if [[ $tier == rama ]] && ((cached < attempted)); then
+            sb_digest_file=$(mktemp)
+            tmp_files+=("$sb_digest_file")
+            sb_code=$(printf 'Authorization: Bearer %s\n' "$turbo_api_token" |
+              curl -sS --connect-timeout 5 --max-time 8 -H @- -o "$sb_digest_file" -w '%{http_code}' \
+                "$turbo_api_url/v1/fingerprint/turbo" 2>/dev/null) || sb_code=000
+            if [[ $sb_code == 200 && -s $sb_digest_file ]]; then
+              cause_tsv=$(turbo_miss_causes "$ci_digest_file" "$sb_digest_file" 2>/dev/null || true)
+              if [[ -n $cause_tsv ]]; then
+                cause_rows="" more_missed=0
+                while IFS=$'\t' read -r crec cf1 cf2 cf3; do
+                  case $crec in
+                    TASK) cause_rows+="| \`$(md "$cf1")\` | $(duration "${cf2:-0}") | $(md "$cf3") |"$'\n' ;;
+                    MORE) more_missed=${cf1:-0} ;;
+                  esac
+                done <<<"$cause_tsv"
+                if [[ -n $cause_rows ]]; then
+                  turbo_causes="#### Turbo miss root causes vs sandbox"$'\n\n'
+                  turbo_causes+="| Task | Duration | Root cause |"$'\n'
+                  turbo_causes+="| --- | --- | --- |"$'\n'
+                  turbo_causes+="$cause_rows"
+                  if ((more_missed > 0)); then
+                    turbo_causes+=$'\n'"_…and $more_missed more missed cacheable task(s)._"$'\n'
+                  fi
+                fi
+              fi
+            fi
+          fi
+        fi
       fi
     fi
   else
@@ -610,6 +1163,9 @@ table=$(
   fi
   if [[ -n $turbo_redflags ]]; then
     printf '%s\n' "$turbo_redflags"
+  fi
+  if [[ -n $turbo_causes ]]; then
+    printf '%s\n' "$turbo_causes"
   fi
   if [[ -n $drift_section ]]; then
     printf '%s\n' "$drift_section"

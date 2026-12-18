@@ -10,7 +10,7 @@ import {
 import type { Config } from "../config.ts";
 import { forbidden, HttpError, unauthorized } from "../errors.ts";
 import { resolveCiPool, resolveTier, type RepositoryVisibility } from "./policy.ts";
-import type { SessionPool, Tier } from "./token.ts";
+import { sanitizeSourceLabel, type SessionPool, type Tier } from "./token.ts";
 
 export const GITHUB_OIDC_ISSUER = "https://token.actions.githubusercontent.com";
 
@@ -34,6 +34,7 @@ export interface CiIdentity {
   branch: string;
   baseBranch?: string;
   pool?: SessionPool;
+  src?: string;
 }
 
 function stringClaim(payload: Record<string, unknown>, name: string): string {
@@ -130,6 +131,7 @@ export async function verifyGithubOidc(
     config,
   );
   const pool = resolveCiPool(repoId, tier, { event_name: eventName, repository_visibility: visibility }, config);
+  const src = sanitizeSourceLabel(optionalStringClaim(payload, "workflow"));
   return {
     repoId,
     repo: stringClaim(payload, "repository"),
@@ -137,5 +139,6 @@ export async function verifyGithubOidc(
     branch,
     ...(baseBranch !== undefined ? { baseBranch } : {}),
     ...(pool !== undefined ? { pool } : {}),
+    ...(src !== undefined ? { src } : {}),
   };
 }

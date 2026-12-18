@@ -17,9 +17,12 @@ and by PR CI (GitHub OIDC). Metrics are a read-only JSON API (`/v1/stats*`, `rk_
 2. `bash scripts/bootstrap.sh --allowed-owners <owner[,owner]> --dry-run` (needs no wrangler
    and no login): read the commands, then run it without `--dry-run`. Add
    `--location weur|enam|wnam|apac|…` (next to whoever compiles; only for a new bucket),
-   `--domain <host>` to serve it on your own hostname instead of workers.dev, and
-   `--with-stats` with `CF_ACCOUNT_ID` and `CF_API_TOKEN` in the environment if you want
-   `/v1/stats`. Note the Worker name it prints: reruns take `--name <it>`.
+   `--domain <host>` to serve it on your own hostname instead of workers.dev (also activates
+   `caches.default` edge caching, which `.workers.dev` skips), and `--with-stats` with
+   `CF_ACCOUNT_ID` and `CF_API_TOKEN` in the environment if you want `/v1/stats`. For
+   multi-region production latency, also enable **R2 Local Uploads**
+   (`pnpm wrangler r2 bucket local-uploads enable <bucket>`). Note the Worker name it prints:
+   reruns take `--name <it>`.
 3. Save the printed URL as the GitHub Actions **secret** `CI_CACHE_URL` (repo or org) and,
    if you use sandboxes, as `CI_CACHE_URL` in their environment. Done.
 
@@ -27,8 +30,10 @@ and by PR CI (GitHub OIDC). Metrics are a read-only JSON API (`/v1/stats*`, `rk_
 
 1. `gh secret set CI_CACHE_URL --repo <owner/repo>`; the owner must be in the Worker's
    `ALLOWED_OWNERS`.
-2. In the workflow: `permissions: id-token: write`, the `setup` step right after checkout
-   (before `Swatinem/rust-cache`) with `continue-on-error: true`, the build in
+2. In the workflow: `permissions: id-token: write`, toolchain setup (`pnpm/action-setup`,
+   `actions/setup-node`, `actions/setup-go`, Rust toolchain rename) **before** `ci-cache/setup`
+   so fingerprints see real versions, `setup` with `continue-on-error: true` (and
+   `Swatinem/rust-cache` **after** `setup`), the build in
    `${{ steps.cache.outputs.workdir || github.workspace }}`, and the `report` step last with
    `if: always()` and `continue-on-error: true` (example below).
 3. Sandboxes (optional, any provider): `skill/ci-cache/scripts/mint-sandbox-key.sh
@@ -53,7 +58,13 @@ and by PR CI (GitHub OIDC). Metrics are a read-only JSON API (`/v1/stats*`, `rk_
   (`no sandbox fingerprint for this branch` means the sandbox didn't run `ci-cache-env.sh` on
   that branch, or `cache-fingerprint.sh` isn't next to it).
 - `GET /v1/stats/branches?repo=<repoId>&includeDiff=true` with an `rk_` key: `reuseAlert: true`
-  means a protocol wrote and CI reused none of it; the redacted fingerprint diff says why.
+  means a non-main branch protocol wrote >= N, CI read it (`ciReads > 0`), and reused none of it;
+  check `partialReuseAlert`, `reuseStatus`, `orphans`, and the redacted fingerprint diff.
+- `GET /v1/stats/timeseries?repo=<repoId>&range=7d` reports hourly/daily `hitRate`, `avgR2Ms`,
+  `p95R2Ms` and active `colos` (plus `X-CI-Cache-Colo` on `POST /v1/session`).
+- In sandboxes, run `bash ~/.ci-cache/ci-cache-check.sh [--strict] [--upload-turbo]` to verify
+  session health, static `turbo.json`/Rust/Go hygiene, live parity vs CI, and upload a sanitized
+  Turbo digest for cross-side miss attribution in `report@v1`.
 - `GET /v1/stats/storage` reports exact R2 bytes/objects from the six-hour cron, or the AE
   estimate before its first snapshot.
 - The tier: `main-ro` (schedule, dispatch) never writes; fork PRs get no OIDC token.
@@ -67,15 +78,15 @@ and by PR CI (GitHub OIDC). Metrics are a read-only JSON API (`/v1/stats*`, `rk_
 | `src/turbo/`, `src/dav/`, `src/go/`, `src/archive/` | the four cache protocols |
 | `src/ratelimit.ts` | per-IP rate limit on requests without a valid credential (`BAD_CREDENTIAL_LIMITER`); valid credentials never reach it |
 | `src/storage/tiers.ts` | tier → R2 read/write prefixes (`main/…`, `ramas/…`), including where fingerprints live |
-| `src/fingerprint/` | `PUT`/`GET /v1/fingerprint`: sandbox and CI cache fingerprints, compared by the action |
-| `src/metrics/record.ts` | one Analytics Engine data point per cache request |
-| `src/stats/` | `/v1/stats`, `/v1/stats/branches` (`includeDiff`), `/v1/stats/repos`, `/v1/stats/storage` (AE SQL API plus the R2 snapshot) |
+| `src/fingerprint/` | `PUT`/`GET /v1/fingerprint` and `/v1/fingerprint/turbo`: cache fingerprints and sanitized Turbo run digests |
+| `src/metrics/record.ts` | one Analytics Engine data point per cache request (`blob1..blob10`, `double1..double5`; `blob1..8`/`double1..2` fixed) |
+| `src/stats/` | `/v1/stats`, `/v1/stats/branches` (`includeDiff`, `orphans`), `/v1/stats/timeseries`, `/v1/stats/repos`, `/v1/stats/storage` |
 | `src/storage/maintenance.ts` | six-hour cron: cursor-resumable R2 inventory, exact storage snapshot in `main/0/`, archive generation pruning |
 | `setup/` | the composite GitHub Action (`action.yml` + `setup.sh` + `fingerprint-compare.sh`) |
-| `report/` | the report action (`action.yml` + `report.sh`): a job summary table at the end of the job, including Go and archive rows |
+| `report/` | the report action (`action.yml` + `report.sh`): job summary table, per-task Turbo breakdown, late-job toolchain drift check, cross-side Turbo miss attribution |
 | `cache/` | the portable archive restore/save action (`action.yml` + `lib/`) |
 | `prune/` | the GitHub Actions cache cleanup action (`action.yml` + `prune.sh`) |
-| `scripts/` | `bootstrap.sh` (deploy your own instance), `ci-cache-env.sh` (sandbox side), `ci-cache-hook.sh` (silent `BASH_ENV` loader for agent shells), `install-sandbox.sh` (installs them, SHA-256 checked; `--check-sums` after changing a file it installs), `cache-fingerprint.sh`, `fingerprint-diff.sh` and `job-durations.sh` (the skill keeps identical copies), `new-key.mjs`, `mint-session.mjs`, `e2e/` |
+| `scripts/` | `bootstrap.sh` (deploy your own instance), `ci-cache-env.sh` (per-checkout/worktree sandbox sessions + `main-ro` + stacked `--base`), `ci-cache-hook.sh` (fast-path silent `BASH_ENV` loader), `ci-cache-check.sh` (doctor CLI + `--upload-turbo`), `install-sandbox.sh` (installs them, SHA-256 checked; `--check-sums` after changing a file it installs), `cache-fingerprint.sh`, `fingerprint-diff.sh` and `job-durations.sh` (the skill keeps identical copies), `new-key.mjs`, `mint-session.mjs`, `e2e/` |
 | `test/` | vitest in the Workers runtime (`@cloudflare/vitest-pool-workers`) |
 | `skill/ci-cache/` | Claude Code skill that onboards other repos onto this engine; a plugin (`.claude-plugin/plugin.json`) listed by the repo's marketplace (`.claude-plugin/marketplace.json`; `claude plugin validate .`) |
 | `openapi.yaml` | the API contract; keep it in sync with `src/` |
@@ -101,8 +112,11 @@ production. `pnpm e2e:bootstrap` tests the bootstrap with a fake `wrangler`.
   (`src/session/policy.ts`). No request field, header or query parameter may choose or
   upgrade it.
 - **`main/` is written only by CI on main**: an OIDC token whose event is in
-  `MAIN_WRITE_EVENTS` on a ref in `MAIN_REFS`. Sandbox keys are always the branch tier,
-  even on a branch named `main`; `main-ro` never writes.
+  `MAIN_WRITE_EVENTS` on a ref in `MAIN_REFS`. Sandbox keys never write to `main/` (on
+  `MAIN_REFS`, `SANDBOX_MAIN_READONLY` narrows them to read-only `main-ro`); `main-ro` never writes.
+- **Analytics Engine column order is fixed.** `blob1..blob8` and `double1..double2` keep
+  their exact meaning and order; new telemetry is strictly additive (`blob9..blob10`,
+  `double3..double5`) so 90-day historical rows stay valid.
 - **Wire values are fixed.** The branch tier's wire value is `rama`, its R2 prefix is
   `ramas/`, its lifecycle rule is `ramas-7d`, and the SQL filters on `'rama'`. The action's
   input and output names and every env var name (`TURBO_*`, `SCCACHE_WEBDAV_*`,
