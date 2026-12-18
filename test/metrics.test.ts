@@ -172,9 +172,9 @@ describe("Analytics Engine SQL", () => {
     const counts = timeseriesCountsSql("ci_cache", { repoId: 4242, range: "7d", bucket: "day", protocol: "turbo", kind: "ci" });
     expect(counts).toContain("toStartOfInterval(timestamp, INTERVAL '1' DAY) AS bucket_start");
     expect(counts).toContain("blob4 = 'turbo' AND blob3 = 'ci'");
-    expect(counts).toContain("_sample_interval * double1, 0.0) AS bytes_read");
-    expect(counts).toContain("_sample_interval * double1, 0.0) AS bytes_written");
-    expect(counts).toContain("_sample_interval * double2, 0.0) AS time_saved_ms");
+    expect(counts).toContain("_sample_interval * double1, 0.0)) AS bytes_read");
+    expect(counts).toContain("_sample_interval * double1, 0.0)) AS bytes_written");
+    expect(counts).toContain("_sample_interval * double2, 0.0)) AS time_saved_ms");
     const latency = timeseriesLatencySql("ci_cache", {
       repoId: 4242,
       range: "24h",
